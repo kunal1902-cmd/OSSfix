@@ -96,6 +96,8 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
   const ref = typeof options.issueRef === "string" ? parseIssueRef(options.issueRef) : options.issueRef;
   const repoFullName = `${ref.owner}/${ref.repo}`;
   const maxAttempts = Math.max(1, options.maxAttempts ?? config.fix.maxAttempts);
+  // Fixed steps + up to (maxAttempts - 1) repair rounds.
+  const totalSteps = 10 + Math.max(0, maxAttempts - 1);
 
   const recorder = await RunRecorder.create(stateDir, {
     mode: "fix",
@@ -137,7 +139,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
 
   try {
     // ── 1. context & gates ────────────────────────────────────────────────
-    log.step("loading issue and repository context", 8);
+    log.step("loading issue and repository context", totalSteps);
     bundle = await fetchIssueBundle({
       client,
       owner: ref.owner,
@@ -226,7 +228,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 2. workspace ──────────────────────────────────────────────────────
-    log.step("preparing an isolated workspace", 8);
+    log.step("preparing an isolated workspace", totalSteps);
     workspace = await prepareWorkspace({
       cwd: deps.cwd,
       config,
@@ -264,7 +266,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 3. investigation ──────────────────────────────────────────────────
-    log.step("searching the codebase", 8);
+    log.step("searching the codebase", totalSteps);
     const issueText = `${issue.title}\n${issue.body ?? ""}`;
     const initialQueries = [
       ...quotedIdentifiers(issueText),
@@ -277,7 +279,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     const searchGroups = new Map<string, SearchGroup>(initialSearch.map((group) => [group.query, group]));
     log.detail(`searched ${initialQueries.length} term(s); ${countHits(initialSearch)} match(es)`);
 
-    log.step("planning the fix", 8);
+    log.step("planning the fix", totalSteps);
     const issueBrief = buildIssueBrief({
       repo,
       issue,
@@ -339,7 +341,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 4. select files and generate the patch ─────────────────────────────
-    log.step("reading relevant files", 8);
+    log.step("reading relevant files", totalSteps);
     const selectedFiles = selectFiles({
       map,
       plan,
@@ -389,7 +391,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       throw new UserError(`Model patch confidence is very low (${patch.confidence.toFixed(2)}); refusing to apply`);
     }
 
-    log.step("applying the patch", 8);
+    log.step("applying the patch", totalSteps);
     let finalPatch: PatchOutput = patch;
     let applied: Awaited<ReturnType<typeof applyPatchPlan>>;
     for (let applyAttempt = 1; ; applyAttempt++) {
@@ -439,7 +441,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     for (const warning of applied.warnings) log.warn(warning);
 
     // ── 5. verify, repair, verify ─────────────────────────────────────────
-    log.step("verifying the change", 8);
+    log.step("verifying the change", totalSteps);
     verification = await runVerification({
       deps,
       workspace,
@@ -454,7 +456,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     let attempt = 1;
     while (verification.status === "failed" && attempt < maxAttempts) {
       attempt++;
-      log.step(`repairing after failed verification (attempt ${attempt}/${maxAttempts})`, 8);
+      log.step(`repairing after failed verification (attempt ${attempt}/${maxAttempts})`, totalSteps);
       const currentDiff = await diffText(workspace.root, workspace.baseSha, options.signal);
       const stat = await diffStat(workspace.root, workspace.baseSha, options.signal);
       const repairFiles = uniquePaths([...stat.files, ...fileBundle.files.map((file) => file.path)]).slice(
@@ -527,7 +529,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 6. diff sanity ────────────────────────────────────────────────────
-    log.step("checking the final diff", 8);
+    log.step("checking the final diff", totalSteps);
     diff = await diffStat(workspace.root, workspace.baseSha, options.signal);
     if (diff.filesChanged === 0) {
       throw new UserError("The patch produced no file changes");
@@ -576,7 +578,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 7. commit ─────────────────────────────────────────────────────────
-    log.step("committing the change", 8);
+    log.step("committing the change", totalSteps);
     const identity = resolveIdentity(deps);
     const signoff = shouldSignoff(config, map.contributing);
     const message = normaliseCommitMessage(finalPatch.commitMessage, issue.title, commitStyle);
@@ -606,7 +608,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     });
 
     if (!options.publish) {
-      log.step("dry run complete", 8);
+      log.step("dry run complete", totalSteps);
       outcome = { status: "dry-run" };
       await recordState("fixed", { branch: workspace.branch });
       await recorder.finish("dry-run", {
@@ -631,7 +633,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       };
     }
 
-    log.step("publishing the pull request", 8);
+    log.step("publishing the pull request", totalSteps);
     await assertPublishBudget({ client, config, login: deps.login, stateDir, logger: log });
     const target = await resolvePushTarget({
       client,
