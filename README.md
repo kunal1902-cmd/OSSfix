@@ -261,6 +261,8 @@ src/
 ## Troubleshooting
 
 - **`Missing LLM credential`** — export the provider key or put it in `.env`; run `ossfix doctor`.
+- **`429 ... no credits remaining`** — the key is valid but the account has no balance. Add credits, switch `llm.provider`, or point `OSSFIX_LLM_MODEL` at a free OpenRouter model such as `nvidia/nemotron-3-ultra-550b-a55b:free`. Free models are rate-limited and weaker at exact patches.
+- **`Model returned an empty response`** — reasoning models can spend the whole token budget on hidden reasoning. Raise `llm.maxTokens` or choose a non-reasoning model.
 - **`No GitHub token found`** — set `GITHUB_TOKEN`; `gh auth login` also works when `gh` is installed.
 - **Rate limits** — ossfix waits out short windows and stops rather than burning the quota. `doctor` shows remaining requests. Reduce discovery queries or run later.
 - **No test command detected** — set `test.command` in the config. Publishing stays blocked unless you explicitly allow unverified changes.

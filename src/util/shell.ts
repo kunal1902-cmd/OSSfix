@@ -84,6 +84,9 @@ export function sanitizedEnv(extra: NodeJS.ProcessEnv = {}, allowSecrets = false
   }
   for (const [key, value] of Object.entries(extra)) {
     if (value === undefined) continue;
+    // Caller-supplied variables are filtered too, so a repository cannot be
+    // handed credentials by accident.
+    if (!allowSecrets && SECRET_KEY.test(key)) continue;
     env[key] = value;
   }
   env.CI = "1";
@@ -169,12 +172,15 @@ function appendTo(buffer: StreamBuffer, chunk: Buffer, maxOutput: number): void 
 }
 
 function renderBuffer(buffer: StreamBuffer, maxOutput: number): string {
-  if (buffer.total <= maxOutput) return buffer.head + buffer.tail;
+  // `tail` holds the last `maxOutput` characters, so for short output it is
+  // the complete text. `head` only exists to preserve the beginning of output
+  // longer than the budget.
+  if (buffer.total <= maxOutput) return buffer.tail;
   const marker = "\n… [output truncated] …\n";
   const headSize = Math.floor(maxOutput * 0.3);
   const tailSize = Math.max(0, maxOutput - headSize - marker.length);
-  const head = (buffer.head + buffer.tail).slice(0, headSize);
-  const tail = (buffer.head + buffer.tail).slice(-tailSize);
+  const head = buffer.head.slice(0, headSize);
+  const tail = buffer.tail.slice(-tailSize);
   return head + marker + tail;
 }
 

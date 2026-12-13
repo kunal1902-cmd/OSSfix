@@ -99,7 +99,9 @@ export class LlmClient {
     const response = await this.complete({
       system: "You are a health check. Reply with exactly: ok",
       messages: [{ role: "user", content: "ping" }],
-      maxTokens: 16,
+      // Reasoning models spend part of the budget on hidden reasoning, so a
+      // 16-token ping can come back empty.
+      maxTokens: 512,
       temperature: 0,
       signal,
       task: "ping",
@@ -284,15 +286,25 @@ export class LlmClient {
     if (!response.ok) throw this.httpError(response.status, await response.text());
 
     const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null }; text?: string }>;
+      choices?: Array<{
+        message?: { content?: string | null; reasoning_content?: string | null };
+        text?: string;
+        finish_reason?: string | null;
+      }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
       error?: { message?: string };
     };
     if (payload.error?.message) throw this.httpError(response.status, payload.error.message);
 
-    const text = payload.choices?.[0]?.message?.content ?? payload.choices?.[0]?.text ?? "";
+    const choice = payload.choices?.[0];
+    const text = choice?.message?.content ?? choice?.text ?? "";
     if (!text.trim()) {
-      throw new LlmError("Model returned an empty response", { hint: "Try a different model or lower max tokens." });
+      const truncated = choice?.finish_reason === "length";
+      throw new LlmError("Model returned an empty response", {
+        hint: truncated
+          ? "The model hit the token cap while reasoning. Raise llm.maxTokens or choose a non-reasoning model."
+          : "Try a different model or check that the model supports chat completions.",
+      });
     }
     return {
       text,

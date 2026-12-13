@@ -128,6 +128,22 @@ export async function verifyFix(options: VerifyOptions): Promise<VerificationRes
     };
   }
 
+  // pytest and unittest exit with 5 when they collect no tests. That is a
+  // detection problem, not a failed patch, so do not trigger repairs.
+  if (result.code === 5 && /no tests ran|no tests collected|collected 0 items/i.test(output)) {
+    return {
+      status: "not-run",
+      command,
+      usedFallback,
+      installCommand,
+      exitCode: result.code,
+      durationMs,
+      output: truncateTail(output, 20_000),
+      reason: "the test command found no tests; set test.command in the config",
+      sandbox,
+    };
+  }
+
   return {
     status: result.code === 0 ? "passed" : "failed",
     command,

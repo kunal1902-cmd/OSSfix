@@ -390,17 +390,50 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     log.step("applying the patch", 8);
-    const applied = await applyPatchPlan(
-      { edits: patch.edits, newFiles: patch.newFiles },
-      {
-        root: workspace.root,
-        denyPaths: config.fix.denyPaths,
-        allowPaths: config.fix.allowPaths,
-        maxFilesChanged: config.fix.maxFilesChanged,
-        maxNewFiles: config.fix.maxNewFiles,
-        signal: options.signal,
-      },
-    );
+    let finalPatch: PatchOutput = patch;
+    let applied: Awaited<ReturnType<typeof applyPatchPlan>>;
+    for (let applyAttempt = 1; ; applyAttempt++) {
+      try {
+        applied = await applyPatchPlan(
+          { edits: finalPatch.edits, newFiles: finalPatch.newFiles },
+          {
+            root: workspace.root,
+            denyPaths: config.fix.denyPaths,
+            allowPaths: config.fix.allowPaths,
+            maxFilesChanged: config.fix.maxFilesChanged,
+            maxNewFiles: config.fix.maxNewFiles,
+            signal: options.signal,
+          },
+        );
+        break;
+      } catch (error) {
+        const recoverable =
+          applyAttempt < 2 && error instanceof UserError && /^Patch rejected:/m.test(error.message);
+        if (!recoverable) throw error;
+        await recorder.save(`patch-apply-error-${applyAttempt}.txt`, errorMessage(error));
+        log.warn(`patch could not be applied; asking the model for a corrected patch`);
+        const correctedPrompt = buildPatchUser({
+          issueBrief,
+          plan,
+          repoContext: compactRepoContext,
+          files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
+          searchResults: searchText,
+          guidance: config.guidance,
+          attempt: 2,
+          previousFeedback:
+            `${errorMessage(error)}\n\nRe-read the file contents above. Every "find" block must be an exact, contiguous excerpt that occurs exactly once.`,
+        });
+        await recorder.save("patch-prompt-corrected.txt", correctedPrompt);
+        finalPatch = await generatePatch(llm, {
+          system: PATCH_SYSTEM,
+          prompt: correctedPrompt,
+          signal: options.signal,
+          task: "patch-correction",
+          maxTokens: config.llm.maxTokens,
+        });
+        await recorder.save("patch-corrected.json", finalPatch);
+      }
+    }
     log.detail(`${applied.changedPaths.length} file(s), ${applied.totalReplacements} replacement(s)`);
     await recorder.save("applied.json", applied);
     for (const warning of applied.warnings) log.warn(warning);
@@ -546,7 +579,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     log.step("committing the change", 8);
     const identity = resolveIdentity(deps);
     const signoff = shouldSignoff(config, map.contributing);
-    const message = normaliseCommitMessage(patch.commitMessage, issue.title, commitStyle);
+    const message = normaliseCommitMessage(finalPatch.commitMessage, issue.title, commitStyle);
     const commit = await commitAll(
       workspace.root,
       message,
@@ -560,9 +593,9 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     log.detail(`${commit.shortSha} ${commit.subject}`);
 
     // ── 8. publish or dry-run ─────────────────────────────────────────────
-    const prTitle = normalisePrTitle(patch.prTitle, issue.title);
+    const prTitle = normalisePrTitle(finalPatch.prTitle, issue.title);
     const prBody = buildPrBody({
-      modelBody: patch.prBody,
+      modelBody: finalPatch.prBody,
       issueTitle: issue.title,
       issueNumber: issue.number,
       plan,

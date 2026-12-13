@@ -78,6 +78,19 @@ describe("verifyFix", () => {
     expect(result.reason).toMatch(/exit code 2/);
   });
 
+  it("treats an empty test discovery as not-run rather than a failed patch", async () => {
+    const result = await verifyFix({
+      root: await root(),
+      plan: plan({
+        command: "node -e \"console.log('Ran 0 tests in 0.000s'); console.log('NO TESTS RAN'); process.exit(5)\"",
+      }),
+      testConfig: baseConfig.test,
+      skipInstall: true,
+    });
+    expect(result.status).toBe("not-run");
+    expect(result.reason).toMatch(/found no tests/);
+  });
+
   it("marks the fallback command when the primary command is missing", async () => {
     const result = await verifyFix({
       root: await root(),
