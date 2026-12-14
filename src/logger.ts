@@ -141,6 +141,15 @@ export class Logger {
     this.stepCounter = 0;
   }
 
+  /**
+   * Emit a step at an explicit position. Used when a run takes a shortcut and
+   * skips later steps, so the counter still reads "4/7" rather than "1/7".
+   */
+  stepAt(index: number, message: string, total?: number): void {
+    this.stepCounter = Math.max(0, index - 1);
+    this.step(message, total);
+  }
+
   /** Indented secondary detail. */
   detail(message: string): void {
     this.emit("info", this.c("dim", `    ${message}`));

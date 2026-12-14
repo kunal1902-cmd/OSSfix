@@ -34,6 +34,12 @@ describe("loadConfig", () => {
     expect(config.llm.provider).toBe("openai");
     expect(config.fix.branchPrefix).toBe("ossfix/");
     expect(config.discovery.labels).toContain("good first issue");
+    expect(config.recipes.enabled).toBe(true);
+    expect(config.recipes.maxFiles).toBe(40);
+    expect(config.claim.enabled).toBe(false);
+    expect(config.claim.hours).toBe(24);
+    expect(config.pr.labelSize).toBe(false);
+    expect(config.pr.labelTracks).toEqual([]);
   });
 
   it("merges a YAML file over defaults", async () => {

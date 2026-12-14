@@ -133,9 +133,18 @@ const commitSchema = z.object({
   signoff: z.enum(["auto", "always", "never"]).default("auto"),
 });
 
+const labelTrackSchema = z.object({
+  label: z.string().min(1),
+  paths: z.array(z.string().min(1)).min(1),
+});
+
 const prSchema = z.object({
   draft: z.boolean().default(true),
   labels: z.array(z.string()).default([]),
+  /** Add a size label (size: S/M/L/XL) based on the diff. */
+  labelSize: z.boolean().default(false),
+  /** Map changed paths to labels, e.g. track: backend. */
+  labelTracks: z.array(labelTrackSchema).default([]),
   footer: z
     .string()
     .default(
@@ -182,6 +191,26 @@ const fixSchema = z.object({
   allowPaths: z.array(z.string()).default([]).describe("Extra glob patterns allowed despite denyPaths."),
 });
 
+const recipesSchema = z.object({
+  enabled: z.boolean().default(true),
+  /** Maximum files a single recipe may touch. */
+  maxFiles: z.number().int().min(1).max(500).default(40),
+  /** SPDX identifier for license headers (auto-detected from LICENSE when empty). */
+  license: z.string().min(1).optional(),
+  /** Only run these recipe ids (empty means all). */
+  only: z.array(z.string()).default([]),
+  /** Never run these recipe ids. */
+  skip: z.array(z.string()).default([]),
+});
+
+const claimSchema = z.object({
+  enabled: z.boolean().default(false),
+  /** How long to hold a claim before it can be released. */
+  hours: z.number().int().min(1).max(720).default(24),
+  /** Also assign the issue to the authenticated user. */
+  assign: z.boolean().default(false),
+});
+
 const limitsSchema = z.object({
   maxPrsPerDay: z.number().int().min(0).default(5),
   maxPrsPerRun: z.number().int().min(0).default(3),
@@ -212,6 +241,8 @@ export const configSchema = z.object({
   test: testSchema.default({}),
   commit: commitSchema.default({}),
   pr: prSchema.default({}),
+  recipes: recipesSchema.default({}),
+  claim: claimSchema.default({}),
   limits: limitsSchema.default({}),
   workspace: workspaceSchema.default({}),
   log: logSchema.default({}),

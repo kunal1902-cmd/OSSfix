@@ -27,6 +27,11 @@ export interface BatchOptions {
   testCommand?: string;
   maxAttempts?: number;
   keepWorkspace?: boolean;
+  claim?: boolean;
+  claimHours?: number;
+  labelSize?: boolean;
+  labelTrack?: boolean;
+  recipes?: boolean;
   signal?: AbortSignal;
 }
 
@@ -135,6 +140,11 @@ export async function runBatch(options: BatchOptions): Promise<BatchSummary> {
           testCommand: options.testCommand,
           maxAttempts: options.maxAttempts,
           keepWorkspace: options.keepWorkspace,
+          claim: options.claim,
+          claimHours: options.claimHours,
+          labelSize: options.labelSize,
+          labelTrack: options.labelTrack,
+          recipes: options.recipes,
           signal: options.signal,
         },
       );

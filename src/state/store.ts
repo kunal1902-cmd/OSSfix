@@ -49,6 +49,19 @@ export interface DailyUsage {
   prs: number;
 }
 
+/** An issue claim posted by ossfix, so it can be released if nothing lands. */
+export interface ClaimRecord {
+  repo: string;
+  number: number;
+  login: string;
+  commentId: number;
+  commentUrl: string;
+  claimedAt: string;
+  expiresAt: string;
+  /** Whether the issue was assigned to `login` as part of the claim. */
+  assigned: boolean;
+}
+
 export interface OssfixState {
   version: number;
   createdAt: string;
@@ -56,6 +69,7 @@ export interface OssfixState {
   issues: Record<string, IssueRecord>;
   pullRequests: PullRequestRecord[];
   usage: Record<string, DailyUsage>;
+  claims: Record<string, ClaimRecord>;
   /** Optional user login used for budget bookkeeping. */
   login?: string;
 }
@@ -69,6 +83,7 @@ export function emptyState(): OssfixState {
     issues: {},
     pullRequests: [],
     usage: {},
+    claims: {},
   };
 }
 
@@ -106,6 +121,7 @@ export async function loadState(baseDir: string): Promise<OssfixState> {
   state.issues = (loaded.issues && typeof loaded.issues === "object" ? loaded.issues : {}) as Record<string, IssueRecord>;
   state.pullRequests = Array.isArray(loaded.pullRequests) ? (loaded.pullRequests as PullRequestRecord[]) : [];
   state.usage = (loaded.usage && typeof loaded.usage === "object" ? loaded.usage : {}) as Record<string, DailyUsage>;
+  state.claims = (loaded.claims && typeof loaded.claims === "object" ? loaded.claims : {}) as Record<string, ClaimRecord>;
   state.login = typeof loaded.login === "string" ? loaded.login : undefined;
   return state;
 }
@@ -240,6 +256,29 @@ export async function countPrsToday(baseDir: string, date = new Date()): Promise
 export async function countIssuesToday(baseDir: string, date = new Date()): Promise<number> {
   const state = await loadState(baseDir);
   return state.usage[todayKey(date)]?.issues ?? 0;
+}
+
+export async function getClaim(baseDir: string, repo: string, number: number): Promise<ClaimRecord | null> {
+  const state = await loadState(baseDir);
+  return state.claims[issueKey(repo, number)] ?? null;
+}
+
+export async function setClaim(baseDir: string, claim: ClaimRecord): Promise<ClaimRecord> {
+  return updateState(baseDir, (state) => {
+    state.claims[issueKey(claim.repo, claim.number)] = claim;
+    return claim;
+  });
+}
+
+export async function deleteClaim(baseDir: string, repo: string, number: number): Promise<void> {
+  await updateState(baseDir, (state) => {
+    delete state.claims[issueKey(repo, number)];
+  });
+}
+
+export async function listClaims(baseDir: string): Promise<ClaimRecord[]> {
+  const state = await loadState(baseDir);
+  return Object.values(state.claims).sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
 }
 
 /** Remove old run directories, keeping the newest `keep`. */

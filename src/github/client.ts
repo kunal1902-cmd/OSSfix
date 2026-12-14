@@ -459,6 +459,54 @@ export class GithubClient {
     return response.data;
   }
 
+  async addAssignees(
+    owner: string,
+    repo: string,
+    number: number,
+    assignees: string[],
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const response = await this.request<unknown>(`/repos/${enc(owner)}/${enc(repo)}/issues/${number}/assignees`, {
+      method: "POST",
+      body: { assignees },
+      signal,
+    });
+    return response.data;
+  }
+
+  async removeAssignees(
+    owner: string,
+    repo: string,
+    number: number,
+    assignees: string[],
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const response = await this.request<unknown>(`/repos/${enc(owner)}/${enc(repo)}/issues/${number}/assignees`, {
+      method: "DELETE",
+      body: { assignees },
+      signal,
+    });
+    return response.data;
+  }
+
+  async createLabel(
+    owner: string,
+    repo: string,
+    label: { name: string; color?: string; description?: string },
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const response = await this.request<unknown>(`/repos/${enc(owner)}/${enc(repo)}/labels`, {
+      method: "POST",
+      body: {
+        name: label.name,
+        color: (label.color ?? "ededed").replace(/^#/, "").slice(0, 6),
+        description: label.description,
+      },
+      signal,
+    });
+    return response.data;
+  }
+
   async searchIssues(query: IssueQuery, signal?: AbortSignal): Promise<SearchResult<GithubIssue>> {
     const response = await this.request<SearchResult<GithubIssue>>("/search/issues", {
       query: {

@@ -1,7 +1,9 @@
 import path from "node:path";
 import type { Config } from "../config.js";
-import type { GithubClient } from "../github/client.js";
-import { fetchIssueBundle, preflightIssue, type IssueBundle } from "../github/issues.js";
+import { describeGithubError, type GithubClient } from "../github/client.js";
+import { fetchIssueBundle, issueLabelNames, preflightIssue, type IssueBundle } from "../github/issues.js";
+import { claimIssue, releaseClaim } from "../github/claims.js";
+import { applyPrLabels, desiredPrLabels } from "../github/labels.js";
 import type { GithubPullRequest } from "../github/types.js";
 import type { LlmClient } from "../llm/client.js";
 import {
@@ -18,14 +20,15 @@ import {
 import { patchSchema, plannerSchema, repairSchema, type PatchOutput, type PlannerOutput } from "../llm/schemas.js";
 import { logger as defaultLogger, type Logger } from "../logger.js";
 import { RunRecorder } from "../state/runs.js";
-import { countPrsToday, getIssueRecord, recordIssueAttempt, recordPullRequest } from "../state/store.js";
+import { countPrsToday, deleteClaim, getIssueRecord, recordIssueAttempt, recordPullRequest, type ClaimRecord } from "../state/store.js";
 import { UserError, errorMessage } from "../util/errors.js";
 import { scanForSecrets } from "../util/secrets.js";
 import { commitSubject, extractKeywords, formatDuration, parseIssueRef, truncate, truncateTail } from "../util/text.js";
 import { buildRepoMap, formatFileBundle, importantFiles, isTextSourcePath, readFilesForPrompt } from "../workspace/repoMap.js";
 import { detectTestPlan, type TestPlan } from "../workspace/detect.js";
-import { applyPatchPlan } from "../workspace/patch.js";
+import { applyPatchPlan, type ApplyResult } from "../workspace/patch.js";
 import { searchRepository, formatSearchResults, type SearchGroup } from "../workspace/search.js";
+import { runRecipes, type RecipeOutcome } from "../recipes/index.js";
 import {
   commitAll,
   diffCheck,
@@ -62,6 +65,15 @@ export interface FixOptions {
   maxAttempts?: number;
   skipTests?: boolean;
   keepWorkspace?: boolean;
+  /** Post a claim comment (and optionally assign) before starting. */
+  claim?: boolean;
+  claimHours?: number;
+  /** Add a size label to the pull request. */
+  labelSize?: boolean;
+  /** Add labels from pr.labelTracks based on changed paths. */
+  labelTrack?: boolean;
+  /** Set to false to skip deterministic recipes. */
+  recipes?: boolean;
   signal?: AbortSignal;
 }
 
@@ -77,6 +89,10 @@ export interface FixResult {
   commit?: string;
   verification?: VerificationResult;
   diff?: DiffStat;
+  /** Id of the deterministic recipe that produced the change, when one did. */
+  recipe?: string;
+  /** Comment posted when --claim was used. */
+  claimUrl?: string;
 }
 
 interface Outcome {
@@ -96,8 +112,9 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
   const ref = typeof options.issueRef === "string" ? parseIssueRef(options.issueRef) : options.issueRef;
   const repoFullName = `${ref.owner}/${ref.repo}`;
   const maxAttempts = Math.max(1, options.maxAttempts ?? config.fix.maxAttempts);
-  // Fixed steps + up to (maxAttempts - 1) repair rounds.
-  const totalSteps = 10 + Math.max(0, maxAttempts - 1);
+  // Fixed steps + up to (maxAttempts - 1) repair rounds. A deterministic
+  // recipe shortens the pipeline, so this is reassigned below.
+  let totalSteps = 10 + Math.max(0, maxAttempts - 1);
 
   const recorder = await RunRecorder.create(stateDir, {
     mode: "fix",
@@ -116,6 +133,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
   let diff: DiffStat | undefined;
   let outcome: Outcome = { status: "failed" };
   let stateRecorded = false;
+  let claim: ClaimRecord | null = null;
 
   const log = rootLogger.child("fix");
   const recordState = async (status: "attempted" | "fixed" | "pr-opened" | "failed" | "skipped", extra: {
@@ -223,6 +241,25 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       return { status: "skipped", runId, runDir, issue: issueInfo, reason };
     }
 
+    if (options.claim ?? config.claim.enabled) {
+      try {
+        claim = await claimIssue({
+          client,
+          stateDir,
+          repo: repo.full_name,
+          number: issue.number,
+          login: deps.login,
+          hours: options.claimHours ?? config.claim.hours,
+          assign: config.claim.assign,
+          signal: options.signal,
+          logger: log,
+        });
+        recorder.update({ notes: [`claimed until ${claim.expiresAt}`] });
+      } catch (error) {
+        log.warn(`could not claim the issue: ${describeGithubError(error)}`);
+      }
+    }
+
     if (options.publish) {
       await assertPublishBudget({ client, config, login: deps.login, stateDir, logger: log });
     }
@@ -265,183 +302,251 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       log.warn("verification disabled by flag");
     }
 
-    // ── 3. investigation ──────────────────────────────────────────────────
-    log.step("searching the codebase", totalSteps);
+    // ── 3. deterministic recipes, then investigation ──────────────────────
+    let plan: PlannerOutput;
+    let finalPatch: PatchOutput;
+    let applied: ApplyResult;
+    let issueBrief = "";
+    let compactRepoContext = "";
+    let searchText = "";
+    let promptFiles: Awaited<ReturnType<typeof readFilesForPrompt>> | null = null;
+    const fileBudget = Math.max(20_000, Math.floor(config.llm.maxContextChars * 0.5));
     const issueText = `${issue.title}\n${issue.body ?? ""}`;
-    const initialQueries = [
-      ...quotedIdentifiers(issueText),
-      ...extractKeywords(issueText, 10),
-    ].slice(0, 10);
-    const initialSearch = await searchRepository(workspace.root, initialQueries, {
-      maxPerQuery: 8,
-      signal: options.signal,
-    });
-    const searchGroups = new Map<string, SearchGroup>(initialSearch.map((group) => [group.query, group]));
-    log.detail(`searched ${initialQueries.length} term(s); ${countHits(initialSearch)} match(es)`);
 
-    log.step("planning the fix", totalSteps);
-    const issueBrief = buildIssueBrief({
-      repo,
-      issue,
-      comments: bundle.comments,
-      testPlan,
-      commitStyle,
-    });
-    const repoContext = buildRepoContext(map);
-    const compactRepoContext = buildRepoContext(map, { includeTree: false });
-    const plannerPrompt = buildPlannerUser({
-      issueBrief,
-      repoContext,
-      searchResults: formatSearchResults([...searchGroups.values()], 12_000),
-      recentCommits: commitStyle.examples.map((subject) => `- ${subject}`).join("\n"),
-      guidance: config.guidance,
-    });
-    await recorder.save("plan-prompt.txt", plannerPrompt);
-    const planResponse = await llm.completeJson(
-      {
-        system: PLANNER_SYSTEM,
-        messages: [{ role: "user", content: plannerPrompt }],
-        maxTokens: Math.min(4_096, config.llm.maxTokens),
-        temperature: Math.min(0.2, config.llm.temperature),
-        signal: options.signal,
-        task: "plan",
-      },
-      plannerSchema,
-      { attempts: 2 },
-    );
-    const plan = planResponse.value;
-    await recorder.save("plan.json", plan);
-    log.detail(`plan: ${plan.feasibility} (confidence ${plan.confidence.toFixed(2)})`);
-
-    if (plan.feasibility !== "fixable") {
-      const reason = `planner marked the issue ${plan.feasibility}: ${plan.reason || plan.summary}`;
-      log.warn(reason);
-      outcome = { status: "skipped", reason };
-      await recordState("skipped", { reason });
-      await recorder.finish("skipped", { notes: [reason] });
-      return { status: "skipped", runId, runDir, issue: issueInfo, reason };
-    }
-    if (plan.confidence < config.fix.minConfidence && !options.force) {
-      const reason = `planner confidence ${plan.confidence.toFixed(2)} is below the threshold ${config.fix.minConfidence}`;
-      log.warn(reason);
-      outcome = { status: "skipped", reason };
-      await recordState("skipped", { reason });
-      await recorder.finish("skipped", { notes: [reason] });
-      return { status: "skipped", runId, runDir, issue: issueInfo, reason };
+    // Recipes are free, deterministic edits. They run before the model and
+    // only when the issue describes a lookup-style change.
+    let recipeOutcome: RecipeOutcome | null = null;
+    if (options.recipes !== false && config.recipes.enabled) {
+      recipeOutcome = await runRecipes(
+        {
+          root: workspace.root,
+          issue: { title: issue.title, body: issue.body ?? "", labels: issueLabelNames(issue) },
+          files: map.files,
+          maxFiles: config.recipes.maxFiles,
+          denyPaths: config.fix.denyPaths,
+          license: config.recipes.license,
+          signal: options.signal,
+          logger: log,
+        },
+        { only: config.recipes.only, skip: config.recipes.skip },
+      );
     }
 
-    // Follow-up searches suggested by the planner.
-    const newQueries = plan.searchQueries.filter((query) => !searchGroups.has(query)).slice(0, 6);
-    if (newQueries.length > 0) {
-      const extra = await searchRepository(workspace.root, newQueries, {
+    // Numbering stays honest when the recipe path skips four stages.
+    const stepAt = (index: number, message: string) =>
+      recipeOutcome ? log.stepAt(index, message, totalSteps) : log.step(message, totalSteps);
+
+    if (recipeOutcome) {
+      totalSteps = 7;
+      log.stepAt(3, "applying a deterministic recipe", totalSteps);
+      log.detail(`${recipeOutcome.id}: ${recipeOutcome.details[0] ?? recipeOutcome.title}`);
+      await recorder.save("recipe.json", recipeOutcome);
+      plan = {
+        feasibility: "fixable",
+        reason: recipeOutcome.reason,
+        summary: `${recipeOutcome.title}: ${recipeOutcome.reason}`,
+        rootCause: "",
+        approach: recipeOutcome.plan,
+        filesToRead: [],
+        searchQueries: [],
+        testPlan: testPlan.command ?? "",
+        confidence: 1,
+        risks: [],
+      };
+      finalPatch = {
+        edits: [],
+        newFiles: [],
+        commitMessage: recipeOutcome.commitMessage,
+        prTitle: recipeOutcome.prTitle,
+        prBody: recipeOutcome.prBody,
+        testsAdded: false,
+        confidence: 1,
+        notes: `deterministic recipe ${recipeOutcome.id}`,
+      };
+      applied = {
+        files: [],
+        changedPaths: recipeOutcome.changedPaths,
+        totalReplacements: 0,
+        warnings: [],
+      };
+      await recorder.save("applied.json", applied);
+      log.detail(`${applied.changedPaths.length} file(s) changed without a model call`);
+    } else {
+      log.step("searching the codebase", totalSteps);
+      const initialQueries = [
+        ...quotedIdentifiers(issueText),
+        ...extractKeywords(issueText, 10),
+      ].slice(0, 10);
+      const initialSearch = await searchRepository(workspace.root, initialQueries, {
         maxPerQuery: 8,
         signal: options.signal,
       });
-      for (const group of extra) searchGroups.set(group.query, group);
-    }
+      const searchGroups = new Map<string, SearchGroup>(initialSearch.map((group) => [group.query, group]));
+      log.detail(`searched ${initialQueries.length} term(s); ${countHits(initialSearch)} match(es)`);
 
-    // ── 4. select files and generate the patch ─────────────────────────────
-    log.step("reading relevant files", totalSteps);
-    const selectedFiles = selectFiles({
-      map,
-      plan,
-      searchGroups: [...searchGroups.values()],
-      maxFiles: config.llm.maxFilesToRead,
-    });
-    const fileBudget = Math.max(20_000, Math.floor(config.llm.maxContextChars * 0.5));
-    const fileBundle = await readFilesForPrompt(workspace.root, selectedFiles, {
-      maxFileChars: config.llm.maxFileChars,
-      maxTotalChars: fileBudget,
-      signal: options.signal,
-    });
-    if (fileBundle.files.length === 0) {
-      throw new UserError("Could not read any relevant repository files for this issue", {
-        hint: "The planner may have chosen invalid paths. Try a different model or issue.",
+      log.step("planning the fix", totalSteps);
+      issueBrief = buildIssueBrief({
+        repo,
+        issue,
+        comments: bundle.comments,
+        testPlan,
+        commitStyle,
       });
-    }
-    log.detail(`read ${fileBundle.files.length} file(s), ${fileBundle.skipped.length} skipped by budget`);
-    await recorder.save("selected-files.json", {
-      requested: selectedFiles,
-      read: fileBundle.files.map((file) => file.path),
-      skipped: fileBundle.skipped,
-      planFiles: plan.filesToRead,
-    });
-
-    const searchText = formatSearchResults([...searchGroups.values()], 12_000);
-    const patchPrompt = buildPatchUser({
-      issueBrief,
-      plan,
-      repoContext: compactRepoContext,
-      files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
-      searchResults: searchText,
-      guidance: config.guidance,
-      attempt: 1,
-    });
-    await recorder.save("patch-prompt.txt", patchPrompt);
-
-    const patch = await generatePatch(llm, {
-      system: PATCH_SYSTEM,
-      prompt: patchPrompt,
-      signal: options.signal,
-      task: "patch",
-      maxTokens: config.llm.maxTokens,
-    });
-    await recorder.save("patch.json", patch);
-    if (patch.confidence < 0.15 && !options.force) {
-      throw new UserError(`Model patch confidence is very low (${patch.confidence.toFixed(2)}); refusing to apply`);
-    }
-
-    log.step("applying the patch", totalSteps);
-    let finalPatch: PatchOutput = patch;
-    let applied: Awaited<ReturnType<typeof applyPatchPlan>>;
-    for (let applyAttempt = 1; ; applyAttempt++) {
-      try {
-        applied = await applyPatchPlan(
-          { edits: finalPatch.edits, newFiles: finalPatch.newFiles },
-          {
-            root: workspace.root,
-            denyPaths: config.fix.denyPaths,
-            allowPaths: config.fix.allowPaths,
-            maxFilesChanged: config.fix.maxFilesChanged,
-            maxNewFiles: config.fix.maxNewFiles,
-            signal: options.signal,
-          },
-        );
-        break;
-      } catch (error) {
-        const recoverable =
-          applyAttempt < 2 && error instanceof UserError && /^Patch rejected:/m.test(error.message);
-        if (!recoverable) throw error;
-        await recorder.save(`patch-apply-error-${applyAttempt}.txt`, errorMessage(error));
-        log.warn(`patch could not be applied; asking the model for a corrected patch`);
-        const correctedPrompt = buildPatchUser({
-          issueBrief,
-          plan,
-          repoContext: compactRepoContext,
-          files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
-          searchResults: searchText,
-          guidance: config.guidance,
-          attempt: 2,
-          previousFeedback:
-            `${errorMessage(error)}\n\nRe-read the file contents above. Every "find" block must be an exact, contiguous excerpt that occurs exactly once.`,
-        });
-        await recorder.save("patch-prompt-corrected.txt", correctedPrompt);
-        finalPatch = await generatePatch(llm, {
-          system: PATCH_SYSTEM,
-          prompt: correctedPrompt,
+      const repoContext = buildRepoContext(map);
+      compactRepoContext = buildRepoContext(map, { includeTree: false });
+      const plannerPrompt = buildPlannerUser({
+        issueBrief,
+        repoContext,
+        searchResults: formatSearchResults([...searchGroups.values()], 12_000),
+        recentCommits: commitStyle.examples.map((subject) => `- ${subject}`).join("\n"),
+        guidance: config.guidance,
+      });
+      await recorder.save("plan-prompt.txt", plannerPrompt);
+      const planResponse = await llm.completeJson(
+        {
+          system: PLANNER_SYSTEM,
+          messages: [{ role: "user", content: plannerPrompt }],
+          maxTokens: Math.min(4_096, config.llm.maxTokens),
+          temperature: Math.min(0.2, config.llm.temperature),
           signal: options.signal,
-          task: "patch-correction",
-          maxTokens: config.llm.maxTokens,
-        });
-        await recorder.save("patch-corrected.json", finalPatch);
+          task: "plan",
+        },
+        plannerSchema,
+        { attempts: 2 },
+      );
+      plan = planResponse.value;
+      await recorder.save("plan.json", plan);
+      log.detail(`plan: ${plan.feasibility} (confidence ${plan.confidence.toFixed(2)})`);
+
+      if (plan.feasibility !== "fixable") {
+        const reason = `planner marked the issue ${plan.feasibility}: ${plan.reason || plan.summary}`;
+        log.warn(reason);
+        outcome = { status: "skipped", reason };
+        await recordState("skipped", { reason });
+        await recorder.finish("skipped", { notes: [reason] });
+        return { status: "skipped", runId, runDir, issue: issueInfo, reason };
       }
+      if (plan.confidence < config.fix.minConfidence && !options.force) {
+        const reason = `planner confidence ${plan.confidence.toFixed(2)} is below the threshold ${config.fix.minConfidence}`;
+        log.warn(reason);
+        outcome = { status: "skipped", reason };
+        await recordState("skipped", { reason });
+        await recorder.finish("skipped", { notes: [reason] });
+        return { status: "skipped", runId, runDir, issue: issueInfo, reason };
+      }
+
+      // Follow-up searches suggested by the planner.
+      const newQueries = plan.searchQueries.filter((query) => !searchGroups.has(query)).slice(0, 6);
+      if (newQueries.length > 0) {
+        const extra = await searchRepository(workspace.root, newQueries, {
+          maxPerQuery: 8,
+          signal: options.signal,
+        });
+        for (const group of extra) searchGroups.set(group.query, group);
+      }
+
+      // ── 4. select files and generate the patch ─────────────────────────────
+      log.step("reading relevant files", totalSteps);
+      const selectedFiles = selectFiles({
+        map,
+        plan,
+        searchGroups: [...searchGroups.values()],
+        maxFiles: config.llm.maxFilesToRead,
+      });
+      const fileBundle = await readFilesForPrompt(workspace.root, selectedFiles, {
+        maxFileChars: config.llm.maxFileChars,
+        maxTotalChars: fileBudget,
+        signal: options.signal,
+      });
+      promptFiles = fileBundle;
+      if (fileBundle.files.length === 0) {
+        throw new UserError("Could not read any relevant repository files for this issue", {
+          hint: "The planner may have chosen invalid paths. Try a different model or issue.",
+        });
+      }
+      log.detail(`read ${fileBundle.files.length} file(s), ${fileBundle.skipped.length} skipped by budget`);
+      await recorder.save("selected-files.json", {
+        requested: selectedFiles,
+        read: fileBundle.files.map((file) => file.path),
+        skipped: fileBundle.skipped,
+        planFiles: plan.filesToRead,
+      });
+
+      searchText = formatSearchResults([...searchGroups.values()], 12_000);
+      const patchPrompt = buildPatchUser({
+        issueBrief,
+        plan,
+        repoContext: compactRepoContext,
+        files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
+        searchResults: searchText,
+        guidance: config.guidance,
+        attempt: 1,
+      });
+      await recorder.save("patch-prompt.txt", patchPrompt);
+
+      const patch = await generatePatch(llm, {
+        system: PATCH_SYSTEM,
+        prompt: patchPrompt,
+        signal: options.signal,
+        task: "patch",
+        maxTokens: config.llm.maxTokens,
+      });
+      await recorder.save("patch.json", patch);
+      if (patch.confidence < 0.15 && !options.force) {
+        throw new UserError(`Model patch confidence is very low (${patch.confidence.toFixed(2)}); refusing to apply`);
+      }
+
+      log.step("applying the patch", totalSteps);
+      finalPatch = patch;
+      for (let applyAttempt = 1; ; applyAttempt++) {
+        try {
+          applied = await applyPatchPlan(
+            { edits: finalPatch.edits, newFiles: finalPatch.newFiles },
+            {
+              root: workspace.root,
+              denyPaths: config.fix.denyPaths,
+              allowPaths: config.fix.allowPaths,
+              maxFilesChanged: config.fix.maxFilesChanged,
+              maxNewFiles: config.fix.maxNewFiles,
+              signal: options.signal,
+            },
+          );
+          break;
+        } catch (error) {
+          const recoverable =
+            applyAttempt < 2 && error instanceof UserError && /^Patch rejected:/m.test(error.message);
+          if (!recoverable) throw error;
+          await recorder.save(`patch-apply-error-${applyAttempt}.txt`, errorMessage(error));
+          log.warn(`patch could not be applied; asking the model for a corrected patch`);
+          const correctedPrompt = buildPatchUser({
+            issueBrief,
+            plan,
+            repoContext: compactRepoContext,
+            files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
+            searchResults: searchText,
+            guidance: config.guidance,
+            attempt: 2,
+            previousFeedback:
+              `${errorMessage(error)}\n\nRe-read the file contents above. Every "find" block must be an exact, contiguous excerpt that occurs exactly once.`,
+          });
+          await recorder.save("patch-prompt-corrected.txt", correctedPrompt);
+          finalPatch = await generatePatch(llm, {
+            system: PATCH_SYSTEM,
+            prompt: correctedPrompt,
+            signal: options.signal,
+            task: "patch-correction",
+            maxTokens: config.llm.maxTokens,
+          });
+          await recorder.save("patch-corrected.json", finalPatch);
+        }
+      }
+      log.detail(`${applied.changedPaths.length} file(s), ${applied.totalReplacements} replacement(s)`);
+      await recorder.save("applied.json", applied);
+      for (const warning of applied.warnings) log.warn(warning);
     }
-    log.detail(`${applied.changedPaths.length} file(s), ${applied.totalReplacements} replacement(s)`);
-    await recorder.save("applied.json", applied);
-    for (const warning of applied.warnings) log.warn(warning);
 
     // ── 5. verify, repair, verify ─────────────────────────────────────────
-    log.step("verifying the change", totalSteps);
+    stepAt(4, "verifying the change");
     verification = await runVerification({
       deps,
       workspace,
@@ -454,12 +559,12 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     await saveVerification(recorder, verification);
 
     let attempt = 1;
-    while (verification.status === "failed" && attempt < maxAttempts) {
+    while (verification.status === "failed" && attempt < maxAttempts && !recipeOutcome) {
       attempt++;
       log.step(`repairing after failed verification (attempt ${attempt}/${maxAttempts})`, totalSteps);
       const currentDiff = await diffText(workspace.root, workspace.baseSha, options.signal);
       const stat = await diffStat(workspace.root, workspace.baseSha, options.signal);
-      const repairFiles = uniquePaths([...stat.files, ...fileBundle.files.map((file) => file.path)]).slice(
+      const repairFiles = uniquePaths([...stat.files, ...(promptFiles?.files ?? []).map((file) => file.path)]).slice(
         0,
         config.llm.maxFilesToRead,
       );
@@ -529,7 +634,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 6. diff sanity ────────────────────────────────────────────────────
-    log.step("checking the final diff", totalSteps);
+    stepAt(5, "checking the final diff");
     diff = await diffStat(workspace.root, workspace.baseSha, options.signal);
     if (diff.filesChanged === 0) {
       throw new UserError("The patch produced no file changes");
@@ -578,7 +683,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     }
 
     // ── 7. commit ─────────────────────────────────────────────────────────
-    log.step("committing the change", totalSteps);
+    stepAt(6, "committing the change");
     const identity = resolveIdentity(deps);
     const signoff = shouldSignoff(config, map.contributing);
     const message = normaliseCommitMessage(finalPatch.commitMessage, issue.title, commitStyle);
@@ -608,7 +713,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     });
 
     if (!options.publish) {
-      log.step("dry run complete", totalSteps);
+      stepAt(7, "dry run complete");
       outcome = { status: "dry-run" };
       await recordState("fixed", { branch: workspace.branch });
       await recorder.finish("dry-run", {
@@ -630,10 +735,12 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
         commit: commit.shortSha,
         verification,
         diff,
+        recipe: recipeOutcome?.id,
+        claimUrl: claim?.commentUrl,
       };
     }
 
-    log.step("publishing the pull request", totalSteps);
+    stepAt(7, "publishing the pull request");
     await assertPublishBudget({ client, config, login: deps.login, stateDir, logger: log });
     const target = await resolvePushTarget({
       client,
@@ -711,11 +818,26 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       base: workspace.baseBranch,
     });
 
-    if (config.pr.labels.length > 0 && !existing) {
-      try {
-        await client.addLabels(repo.full_name.split("/")[0]!, repo.name, pr.number, config.pr.labels, options.signal);
-      } catch (error) {
-        log.warn(`could not add labels: ${errorMessage(error)}`);
+    if (!existing) {
+      const labels = desiredPrLabels({
+        config,
+        changedPaths: diff.files,
+        additions: diff.additions,
+        deletions: diff.deletions,
+        size: Boolean(options.labelSize || config.pr.labelSize),
+        tracks: Boolean(options.labelTrack || config.pr.labelTracks.length > 0),
+      });
+      if (labels.length > 0) {
+        const labelled = await applyPrLabels({
+          client,
+          owner: repo.full_name.split("/")[0]!,
+          repo: repo.name,
+          number: pr.number,
+          labels,
+          signal: options.signal,
+          logger: log,
+        });
+        if (labelled.applied.length > 0) log.detail(`labels: ${labelled.applied.join(", ")}`);
       }
     }
 
@@ -761,6 +883,8 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       commit: commit.shortSha,
       verification,
       diff,
+      recipe: recipeOutcome?.id,
+      claimUrl: claim?.commentUrl,
     };
   } catch (error) {
     outcome = { status: "failed", reason: errorMessage(error) };
@@ -774,6 +898,20 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     await recorder.fail(errorMessage(error));
     throw error;
   } finally {
+    if (claim) {
+      if (outcome.status === "published" || outcome.prUrl) {
+        // A pull request fulfils the claim: drop the bookkeeping entry.
+        await deleteClaim(stateDir, claim.repo, claim.number).catch(() => undefined);
+      } else {
+        await releaseClaim({
+          client,
+          stateDir,
+          claim,
+          reason: outcome.reason ? truncate(outcome.reason, 200) : `the run ended as ${outcome.status}`,
+          logger: log,
+        }).catch((error) => log.warn(`could not release the claim: ${errorMessage(error)}`));
+      }
+    }
     if (workspace) {
       const keep =
         options.keepWorkspace ||

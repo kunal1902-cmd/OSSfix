@@ -6,6 +6,7 @@ import { runDiscover } from "./tasks/discover.js";
 import { runDoctor } from "./tasks/doctor.js";
 import { fixIssue } from "./tasks/fixIssue.js";
 import { runInit } from "./tasks/init.js";
+import { runPrune } from "./tasks/prune.js";
 import { reviewPullRequest } from "./tasks/review.js";
 import { runStats } from "./tasks/stats.js";
 import { triageIssue } from "./tasks/triage.js";
@@ -93,7 +94,12 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         .option("--skip-tests", "skip verification entirely (dry runs only)")
         .option("--test-command <command>", "override the detected test command")
         .option("--max-attempts <count>", "maximum patch/repair attempts", positiveInt)
-        .option("--keep-workspace", "keep the cloned workspace for inspection");
+        .option("--keep-workspace", "keep the cloned workspace for inspection")
+        .option("--claim", "post a claim comment before starting")
+        .option("--claim-hours <hours>", "how long to hold the claim", positiveInt)
+        .option("--label-size", "add a size: S/M/L/XL label to the pull request")
+        .option("--label-track", "add labels from pr.labelTracks to the pull request")
+        .option("--no-recipes", "skip deterministic recipes and always use the model");
 
     // ── init ────────────────────────────────────────────────────────────────
     program
@@ -184,6 +190,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             testCommand: options.testCommand,
             maxAttempts: options.maxAttempts,
             keepWorkspace: options.keepWorkspace,
+            claim: options.claim,
+            claimHours: options.claimHours,
+            labelSize: options.labelSize,
+            labelTrack: options.labelTrack,
+            recipes: options.recipes,
             signal: controller.signal,
           },
         );
@@ -218,6 +229,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         testCommand: options.testCommand,
         maxAttempts: options.maxAttempts,
         keepWorkspace: options.keepWorkspace,
+        claim: options.claim,
+        claimHours: options.claimHours,
+        labelSize: options.labelSize,
+        labelTrack: options.labelTrack,
+        recipes: options.recipes,
         signal: controller.signal,
       });
       if (globals().json) printJson(summary);
@@ -291,6 +307,18 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         if (globals().json) printJson(result);
       });
 
+    // ── prune ───────────────────────────────────────────────────────────────
+    program
+      .command("prune")
+      .description("release expired issue claims that never produced a pull request")
+      .option("--apply", "actually release expired claims (default is a report)")
+      .action(async (options: { apply?: boolean }) => {
+        const runtime = await createRuntime({ cwd: cwd(), configPath: configPath(), logger: logger(), signal: controller.signal });
+        applyConfigLogLevel(runtime.config.log.level, globals(), logger());
+        const result = await runPrune({ runtime, apply: options.apply, signal: controller.signal });
+        if (globals().json) printJson(result);
+      });
+
     program.configureHelp({ sortSubcommands: true });
     await program.parseAsync(argv);
   } finally {
@@ -318,6 +346,11 @@ interface FixCliOptions {
   testCommand?: string;
   maxAttempts?: number;
   keepWorkspace?: boolean;
+  claim?: boolean;
+  claimHours?: number;
+  labelSize?: boolean;
+  labelTrack?: boolean;
+  recipes?: boolean;
 }
 
 interface BatchCliOptions extends DiscoverCliOptions, FixCliOptions {

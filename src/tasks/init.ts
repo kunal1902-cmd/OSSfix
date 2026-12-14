@@ -108,8 +108,31 @@ commit:
 pr:
   draft: true
   labels: []
+  # Add size: S/M/L/XL based on the diff.
+  labelSize: false
+  # Map changed paths to labels, e.g.:
+  # labelTracks:
+  #   - label: "track: backend"
+  #     paths: ["src/server/**"]
+  labelTracks: []
   # {login} and {repo} are substituted.
-  # footer: "_Prepared with ossfix by @{login}. Please review carefully._"  updateExisting: false
+  # footer: "_Prepared with ossfix by @{login}. Please review carefully._"
+  updateExisting: false
+
+# Deterministic fixers that run before the model (no tokens, fully reproducible).
+recipes:
+  enabled: true
+  maxFiles: 40
+  # license: MIT          # SPDX id for license-header (auto-detected otherwise)
+  only: []                # dependency-bump, version-bump, license-header, lint-autofix
+  skip: []
+
+# Claim an issue before working on it, and release the claim when no PR lands.
+claim:
+  enabled: false
+  hours: 24
+  # Also assign the issue to the authenticated user.
+  assign: false
 
 limits:
   maxPrsPerDay: 5
