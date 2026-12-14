@@ -6,7 +6,7 @@ const HEADER_REQUEST =
   /(?:spdx|license|licence|copyright)[\s-]+(?:header|notice|comment)|missing\s+(?:license|licence|copyright)|add\s+(?:an?\s+)?(?:spdx|license|licence)\s+headers?/i;
 
 const LINE_COMMENT = new Set([
-  "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "java", "kt", "kts", "c", "h", "cc",
+  "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "java", "kt", "kts", "cc",
   "cpp", "cxx", "hpp", "cs", "swift", "rs", "dart", "scala", "php", "groovy", "proto", "gradle",
 ]);
 
@@ -15,11 +15,14 @@ const HASH_COMMENT = new Set([
   "toml", "tf", "mk", "ex", "exs", "cr", "coffee",
 ]);
 
-const BLOCK_COMMENT = new Set(["css", "scss", "sass", "less", "styl"]);
+// C keeps the block-comment convention most of these codebases already use.
+const BLOCK_COMMENT = new Set(["css", "scss", "sass", "less", "styl", "c", "h"]);
 const HTML_COMMENT = new Set(["html", "htm", "xml", "svg", "vue", "svelte", "xhtml"]);
 const DASH_COMMENT = new Set(["sql", "lua", "hs", "elm"]);
 
 const SKIP_FILE = /(\.min\.(js|css)$|\.d\.ts$|\.snap$|(^|\/)(__snapshots__|fixtures?|testdata|samples?)\/)/i;
+/** Configuration files are only touched when the issue asks for them by name. */
+const CONFIG_FILE = /\.(ya?ml|toml|ini|cfg|conf|json)$/i;
 
 type CommentStyle = "line" | "hash" | "block" | "html" | "dash";
 
@@ -185,7 +188,7 @@ export const licenseHeaderRecipe: Recipe = {
     // An issue that lists the files to change narrows the edit scope, but the
     // repository-wide headers still tell us which identifier it uses.
     const mentioned = filesMentionedInIssue(issueText, eligible);
-    const candidates = mentioned.length > 0 ? mentioned : eligible;
+    const candidates = mentioned.length > 0 ? mentioned : eligible.filter((file) => !CONFIG_FILE.test(file));
 
     const headerSamples: string[] = [];
     for (const file of eligible.slice(0, 20)) {
@@ -239,7 +242,7 @@ export const licenseHeaderRecipe: Recipe = {
       changedPaths,
       details: [
         `added headers to ${added} file(s) using ${spdx}`,
-        ...(remaining > 0 ? [`${remaining} more file(s) still need a header (raise recipes.maxFiles)`] : []),
+        ...(remaining > 0 ? [`${remaining} more file(s) still need a header (raise recipes.maxFiles and fix.maxFilesChanged)`] : []),
         ...details.slice(0, 12),
       ],
       commitMessage: "chore: add SPDX license headers",

@@ -122,13 +122,16 @@ its pattern and the edit can be verified in the workspace:
 | `lint-autofix` | running the repository's own formatter/linter fix script | "fix the lint/formatting errors" |
 
 Recipes never call the network or the LLM, respect `fix.denyPaths` and `recipes.maxFiles`,
-and have their changes verified and diff-checked like any model patch. `dependency-bump`
+and have their changes verified and diff-checked like any model patch. A recipe is capped
+at the smaller of `recipes.maxFiles` and `fix.maxFilesChanged`, so it cannot produce a PR
+that the diff guard would reject. `dependency-bump`
 reads the root manifest plus every `Cargo.toml`, `go.mod`, `pyproject.toml` and requirements
 file in the repository map, so workspace monorepos work. `license-header` resolves the
 identifier from `recipes.license`, then the header the issue quotes, then headers the
 repository already uses, then package metadata or the `LICENSE` file — and when the issue
 names the files to change, only those are touched while the ones it says to leave alone are
-skipped. Configure recipes with `recipes.enabled`, `recipes.only` / `recipes.skip` and
+skipped. Configuration files (`*.yml`, `*.toml`, `*.json`, …) are only touched when the issue
+names them. Configure recipes with `recipes.enabled`, `recipes.only` / `recipes.skip` and
 `recipes.license`, or disable them for a single run with `--no-recipes`.
 
 #### Issue claims

@@ -322,7 +322,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
           root: workspace.root,
           issue: { title: issue.title, body: issue.body ?? "", labels: issueLabelNames(issue) },
           files: map.files,
-          maxFiles: config.recipes.maxFiles,
+          maxFiles: Math.min(config.recipes.maxFiles, config.fix.maxFilesChanged),
           denyPaths: config.fix.denyPaths,
           license: config.recipes.license,
           signal: options.signal,

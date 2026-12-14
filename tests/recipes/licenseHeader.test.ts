@@ -67,6 +67,7 @@ describe("commentStyleFor", () => {
     expect(commentStyleFor("styles/main.css")).toBe("block");
     expect(commentStyleFor("index.html")).toBe("html");
     expect(commentStyleFor("schema.sql")).toBe("dash");
+    expect(commentStyleFor("avahi-core/dns.c")).toBe("block");
     expect(commentStyleFor("Dockerfile")).toBe("hash");
     expect(commentStyleFor("README.md")).toBeNull();
     expect(commentStyleFor("data.json")).toBeNull();
@@ -74,6 +75,7 @@ describe("commentStyleFor", () => {
 
   it("builds the SPDX line per style", () => {
     expect(spdxHeader("line", "MIT")).toBe("// SPDX-License-Identifier: MIT");
+    expect(spdxHeader("block", "MIT")).toBe("/* SPDX-License-Identifier: MIT */");
     expect(spdxHeader("html", "MIT")).toBe("<!-- SPDX-License-Identifier: MIT -->");
   });
 });
@@ -166,6 +168,27 @@ describe("license-header recipe", () => {
     const result = await licenseHeaderRecipe.apply(ctx);
     expect(result.changedPaths.sort()).toEqual(["src/one.rs", "src/two.rs"]);
     expect(await readFile(path.join(root, "src/untouched.rs"), "utf8")).toBe("fn untouched() {}\n");
+  });
+
+  it("leaves configuration files alone unless the issue names them", async () => {
+    const root = await makeRepo({
+      "LICENSE": "MIT License\n\nPermission is hereby granted, free of charge",
+      "src/app.ts": "export const a = 1;\n",
+      ".packit.yml": "---\nspecfile_path: app.spec\n",
+    });
+    const ctx = recipeContext(root, {
+      issue: { title: "Add SPDX headers", body: "missing license notice", labels: [] },
+      files: [".packit.yml", "src/app.ts"],
+    });
+    const result = await licenseHeaderRecipe.apply(ctx);
+    expect(result.changedPaths).toEqual(["src/app.ts"]);
+
+    const named = recipeContext(root, {
+      issue: { title: "Add SPDX headers", body: "also add one to .packit.yml", labels: [] },
+      files: [".packit.yml", "src/app.ts"],
+    });
+    const namedResult = await licenseHeaderRecipe.apply(named);
+    expect(namedResult.changedPaths).toEqual([".packit.yml"]);
   });
 
   it("reports files left over the budget", async () => {
