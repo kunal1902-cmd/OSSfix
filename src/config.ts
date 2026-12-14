@@ -8,40 +8,6 @@ import { ConfigError } from "./util/errors.js";
 import { expandHome, pathExists, readTextIfExists } from "./util/fs.js";
 import { runTool } from "./util/shell.js";
 
-export const PROVIDER_PRESETS = {
-  openai: {
-    baseUrl: "https://api.openai.com/v1",
-    keyEnv: "OPENAI_API_KEY",
-    model: "gpt-4.1",
-    style: "openai" as const,
-  },
-  anthropic: {
-    baseUrl: "https://api.anthropic.com",
-    keyEnv: "ANTHROPIC_API_KEY",
-    model: "claude-sonnet-4-5",
-    style: "anthropic" as const,
-  },
-  openrouter: {
-    baseUrl: "https://openrouter.ai/api/v1",
-    keyEnv: "OPENROUTER_API_KEY",
-    model: "anthropic/claude-sonnet-4.5",
-    style: "openai" as const,
-  },
-  ollama: {
-    baseUrl: "http://127.0.0.1:11434/v1",
-    keyEnv: undefined,
-    model: "qwen2.5-coder:14b",
-    style: "openai" as const,
-  },
-  custom: {
-    baseUrl: "",
-    keyEnv: "LLM_API_KEY",
-    model: "",
-    style: "openai" as const,
-  },
-} as const;
-
-export type ProviderName = keyof typeof PROVIDER_PRESETS;
 
 const githubSchema = z.object({
   baseUrl: z.string().url().default("https://api.github.com"),
@@ -56,26 +22,6 @@ const githubSchema = z.object({
   login: z.string().optional(),
   authorName: z.string().optional(),
   authorEmail: z.string().email().optional(),
-});
-
-const llmSchema = z.object({
-  provider: z.enum(["openai", "anthropic", "openrouter", "ollama", "custom"]).default("openai"),
-  /** Required. Defaults are provider-specific and applied by resolveLlm(). */
-  model: z.string().min(1).optional(),
-  baseUrl: z.string().url().optional(),
-  apiKeyEnv: z.string().min(1).optional(),
-  maxTokens: z.number().int().min(256).max(200_000).default(8192),
-  temperature: z.number().min(0).max(2).default(0.2),
-  timeoutMs: z.number().int().min(5_000).max(1_800_000).default(300_000),
-  maxRetries: z.number().int().min(0).max(10).default(3),
-  /** Characters of repository context sent to the model per call. */
-  maxContextChars: z.number().int().min(4_000).default(140_000),
-  /** Characters read from a single file. */
-  maxFileChars: z.number().int().min(500).default(28_000),
-  /** Upper bound on files read for one fix. */
-  maxFilesToRead: z.number().int().min(1).max(40).default(10),
-  /** Approximate token budget per run, used as a hard stop. */
-  maxTokensPerRun: z.number().int().min(10_000).default(600_000),
 });
 
 const discoverySchema = z.object({
@@ -156,10 +102,7 @@ const prSchema = z.object({
 
 const fixSchema = z.object({
   branchPrefix: z.string().min(1).default("ossfix/"),
-  maxAttempts: z.number().int().min(1).max(6).default(3),
-  minConfidence: z.number().min(0).max(1).default(0.3),
   maxFilesChanged: z.number().int().min(1).max(30).default(8),
-  maxNewFiles: z.number().int().min(0).max(10).default(3),
   maxDiffLines: z.number().int().min(10).max(5000).default(600),
   maxRepoSizeMb: z.number().int().min(1).default(600),
   /** Refuse issues that are clearly assigned, in progress, or have a linked PR. */
@@ -188,7 +131,6 @@ const fixSchema = z.object({
       "**/Cargo.lock",
     ])
     .describe("Glob patterns the bot may never modify. Override with --allow-path."),
-  allowPaths: z.array(z.string()).default([]).describe("Extra glob patterns allowed despite denyPaths."),
 });
 
 const recipesSchema = z.object({
@@ -224,8 +166,6 @@ const workspaceSchema = z.object({
   root: z.string().default(".ossfix"),
   keep: z.boolean().default(false),
   cloneDepth: z.number().int().min(1).max(500).default(20),
-  /** Abort if the checked-out repository exceeds this size. */
-  maxSizeMb: z.number().int().min(1).default(800),
 });
 
 const logSchema = z.object({
@@ -235,7 +175,6 @@ const logSchema = z.object({
 
 export const configSchema = z.object({
   github: githubSchema.default({}),
-  llm: llmSchema.default({}),
   discovery: discoverySchema.default({}),
   fix: fixSchema.default({}),
   test: testSchema.default({}),
@@ -246,27 +185,9 @@ export const configSchema = z.object({
   limits: limitsSchema.default({}),
   workspace: workspaceSchema.default({}),
   log: logSchema.default({}),
-  /** Extra guidance appended to the fixer system prompt (house style, etc.). */
-  guidance: z.string().default(""),
 });
 
 export type Config = z.infer<typeof configSchema>;
-export type LlmConfig = Config["llm"];
-export type GithubConfig = Config["github"];
-
-export interface EffectiveLlm {
-  provider: ProviderName;
-  style: "openai" | "anthropic";
-  baseUrl: string;
-  model: string;
-  apiKey?: string;
-  apiKeyEnv?: string;
-  maxTokens: number;
-  temperature: number;
-  timeoutMs: number;
-  maxRetries: number;
-}
-
 export interface LoadedConfig {
   config: Config;
   path: string | null;
@@ -336,10 +257,6 @@ function applyEnvOverrides(raw: Record<string, unknown>): Record<string, unknown
   };
   set("github", "baseUrl", process.env.GITHUB_API_URL);
   set("github", "tokenEnv", process.env.OSSFIX_GITHUB_TOKEN_ENV);
-  set("llm", "provider", process.env.OSSFIX_LLM_PROVIDER);
-  set("llm", "model", process.env.OSSFIX_LLM_MODEL);
-  set("llm", "baseUrl", process.env.OSSFIX_LLM_BASE_URL);
-  set("llm", "apiKeyEnv", process.env.OSSFIX_LLM_API_KEY_ENV);
   set("log", "level", process.env.OSSFIX_LOG_LEVEL);
   set("workspace", "root", process.env.OSSFIX_WORKSPACE_ROOT);
   return next;
@@ -384,45 +301,6 @@ export async function loadConfig(options: { configPath?: string; cwd?: string } 
   }
 
   return { config: result.data, path: file, cwd };
-}
-
-/** Resolve provider credentials, base URL and model for the chosen LLM. */
-export function resolveLlm(config: Config): EffectiveLlm {
-  const preset = PROVIDER_PRESETS[config.llm.provider];
-  const model = config.llm.model ?? preset.model;
-  const baseUrl = (config.llm.baseUrl ?? preset.baseUrl).replace(/\/+$/, "");
-  const apiKeyEnv = config.llm.apiKeyEnv ?? preset.keyEnv;
-  if (!model) {
-    throw new ConfigError(
-      `No model configured for provider "${config.llm.provider}".`,
-      "Set llm.model in ossfix.config.yaml or OSSFIX_LLM_MODEL.",
-    );
-  }
-  if (!baseUrl) {
-    throw new ConfigError(
-      `No base URL configured for provider "${config.llm.provider}".`,
-      "Set llm.baseUrl or use a known provider (openai, anthropic, openrouter, ollama).",
-    );
-  }
-  const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
-  if (apiKeyEnv && config.llm.provider !== "ollama" && !apiKey) {
-    throw new ConfigError(
-      `Missing LLM credential: environment variable ${apiKeyEnv} is not set.`,
-      `Export ${apiKeyEnv} or add it to .env. Run \`ossfix doctor\` to check setup.`,
-    );
-  }
-  return {
-    provider: config.llm.provider,
-    style: preset.style,
-    baseUrl,
-    model,
-    apiKey,
-    apiKeyEnv,
-    maxTokens: config.llm.maxTokens,
-    temperature: config.llm.temperature,
-    timeoutMs: config.llm.timeoutMs,
-    maxRetries: config.llm.maxRetries,
-  };
 }
 
 /** Resolve the GitHub token from config, env, or the gh CLI. */

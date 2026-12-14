@@ -25,13 +25,11 @@ export interface BatchOptions {
   allowAssigned?: boolean;
   skipTests?: boolean;
   testCommand?: string;
-  maxAttempts?: number;
   keepWorkspace?: boolean;
   claim?: boolean;
   claimHours?: number;
   labelSize?: boolean;
   labelTrack?: boolean;
-  recipes?: boolean;
   signal?: AbortSignal;
 }
 
@@ -121,7 +119,6 @@ export async function runBatch(options: BatchOptions): Promise<BatchSummary> {
       const result = await fixIssue(
         {
           client: runtime.client,
-          llm: runtime.createLlm({ signal: options.signal }),
           config: runtime.config,
           cwd: runtime.cwd,
           stateDir: runtime.stateDir,
@@ -138,13 +135,11 @@ export async function runBatch(options: BatchOptions): Promise<BatchSummary> {
           allowAssigned: options.allowAssigned,
           skipTests: options.skipTests,
           testCommand: options.testCommand,
-          maxAttempts: options.maxAttempts,
           keepWorkspace: options.keepWorkspace,
           claim: options.claim,
           claimHours: options.claimHours,
           labelSize: options.labelSize,
           labelTrack: options.labelTrack,
-          recipes: options.recipes,
           signal: options.signal,
         },
       );

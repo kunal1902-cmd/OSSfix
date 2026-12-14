@@ -1,16 +1,9 @@
 import path from "node:path";
-import {
-  loadConfig,
-  resolveGithubToken,
-  resolveLlm,
-  workspaceRoot,
-  type Config,
-  type LoadedConfig,
-} from "./config.js";
+import { loadConfig, resolveGithubToken, workspaceRoot, type Config, type LoadedConfig } from "./config.js";
 import { GithubClient } from "./github/client.js";
 import type { GithubUser } from "./github/types.js";
-import { LlmClient } from "./llm/client.js";
-import { Logger, configureLogger, logger as defaultLogger } from "./logger.js";import { ensureDir } from "./util/fs.js";
+import { Logger, configureLogger, logger as defaultLogger } from "./logger.js";
+import { ensureDir } from "./util/fs.js";
 
 export interface Runtime {
   config: Config;
@@ -23,8 +16,6 @@ export interface Runtime {
   login: string;
   user: GithubUser;
   client: GithubClient;
-  /** Create an LLM client bound to the runtime's token budget and logger. */
-  createLlm(options?: { signal?: AbortSignal }): LlmClient;
 }
 
 export interface CreateRuntimeOptions {
@@ -61,9 +52,6 @@ export async function createRuntime(options: CreateRuntimeOptions = {}): Promise
       login: loaded.config.github.login ?? "",
       user: { login: loaded.config.github.login ?? "", id: 0 },
       client: undefined as unknown as GithubClient,
-      createLlm: () => {
-        throw new Error("runtime is local-only");
-      },
     };
   }
 
@@ -94,14 +82,6 @@ export async function createRuntime(options: CreateRuntimeOptions = {}): Promise
     login,
     user,
     client,
-    createLlm: (llmOptions = {}) => {
-      const effective = resolveLlm(loaded.config);
-      return new LlmClient(effective, {
-        logger,
-        signal: llmOptions.signal ?? options.signal,
-        tokenBudget: loaded.config.llm.maxTokensPerRun,
-      });
-    },
   };
 
   logger.debug(`authenticated as @${login} (token from ${source})`);

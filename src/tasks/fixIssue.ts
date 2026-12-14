@@ -5,29 +5,14 @@ import { fetchIssueBundle, issueLabelNames, preflightIssue, type IssueBundle } f
 import { claimIssue, releaseClaim } from "../github/claims.js";
 import { applyPrLabels, desiredPrLabels } from "../github/labels.js";
 import type { GithubPullRequest } from "../github/types.js";
-import type { LlmClient } from "../llm/client.js";
-import {
-  PATCH_SYSTEM,
-  PLANNER_SYSTEM,
-  REPAIR_SYSTEM,
-  buildIssueBrief,
-  buildPatchUser,
-  buildPlannerUser,
-  buildRepairUser,
-  buildRepoContext,
-  isSubstantivePatch,
-} from "../llm/prompts.js";
-import { patchSchema, plannerSchema, repairSchema, type PatchOutput, type PlannerOutput } from "../llm/schemas.js";
 import { logger as defaultLogger, type Logger } from "../logger.js";
 import { RunRecorder } from "../state/runs.js";
 import { countPrsToday, deleteClaim, getIssueRecord, recordIssueAttempt, recordPullRequest, type ClaimRecord } from "../state/store.js";
 import { UserError, errorMessage } from "../util/errors.js";
 import { scanForSecrets } from "../util/secrets.js";
-import { commitSubject, extractKeywords, formatDuration, parseIssueRef, truncate, truncateTail } from "../util/text.js";
-import { buildRepoMap, formatFileBundle, importantFiles, isTextSourcePath, readFilesForPrompt } from "../workspace/repoMap.js";
+import { commitSubject, formatDuration, parseIssueRef, truncate, truncateTail } from "../util/text.js";
+import { buildRepoMap } from "../workspace/repoMap.js";
 import { detectTestPlan, type TestPlan } from "../workspace/detect.js";
-import { applyPatchPlan, type ApplyResult } from "../workspace/patch.js";
-import { searchRepository, formatSearchResults, type SearchGroup } from "../workspace/search.js";
 import { runRecipes, type RecipeOutcome } from "../recipes/index.js";
 import {
   commitAll,
@@ -45,7 +30,6 @@ import type { IssueRef } from "../util/text.js";
 
 export interface FixDependencies {
   client: GithubClient;
-  llm: LlmClient;
   config: Config;
   cwd: string;
   stateDir: string;
@@ -62,7 +46,6 @@ export interface FixOptions {
   allowUnverified?: boolean;
   allowAssigned?: boolean;
   testCommand?: string;
-  maxAttempts?: number;
   skipTests?: boolean;
   keepWorkspace?: boolean;
   /** Post a claim comment (and optionally assign) before starting. */
@@ -72,8 +55,6 @@ export interface FixOptions {
   labelSize?: boolean;
   /** Add labels from pr.labelTracks based on changed paths. */
   labelTrack?: boolean;
-  /** Set to false to skip deterministic recipes. */
-  recipes?: boolean;
   signal?: AbortSignal;
 }
 
@@ -103,24 +84,21 @@ interface Outcome {
 }
 
 /**
- * End-to-end fix for one issue: clone → plan → patch → verify → repair →
- * commit → publish (or dry-run). All state and artifacts are recorded.
+ * End-to-end fix for one issue: clone → recipe → verify → commit → publish
+ * (or dry-run). Nothing is inferred by a model: when no deterministic recipe
+ * matches, the run stops with a "skipped" result. All artifacts are recorded.
  */
 export async function fixIssue(deps: FixDependencies, options: FixOptions): Promise<FixResult> {
   const rootLogger = (deps.logger ?? defaultLogger).child("fix");
-  const { client, llm, config, stateDir } = deps;
+  const { client, config, stateDir } = deps;
   const ref = typeof options.issueRef === "string" ? parseIssueRef(options.issueRef) : options.issueRef;
   const repoFullName = `${ref.owner}/${ref.repo}`;
-  const maxAttempts = Math.max(1, options.maxAttempts ?? config.fix.maxAttempts);
-  // Fixed steps + up to (maxAttempts - 1) repair rounds. A deterministic
-  // recipe shortens the pipeline, so this is reassigned below.
-  let totalSteps = 10 + Math.max(0, maxAttempts - 1);
+  const totalSteps = 7;
 
   const recorder = await RunRecorder.create(stateDir, {
     mode: "fix",
     repo: repoFullName,
     issueNumber: ref.number,
-    usageProvider: () => llm.getUsage(),
   });
   const runId = recorder.id;
   const runDir = recorder.artifactDir;
@@ -172,8 +150,6 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     recorder.update({
       repo: repo.full_name,
       issue: issueInfo,
-      model: llm.config.model,
-      provider: llm.config.provider,
     });
     await recorder.save("issue.json", {
       repo: {
@@ -302,21 +278,9 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       log.warn("verification disabled by flag");
     }
 
-    // ── 3. deterministic recipes, then investigation ──────────────────────
-    let plan: PlannerOutput;
-    let finalPatch: PatchOutput;
-    let applied: ApplyResult;
-    let issueBrief = "";
-    let compactRepoContext = "";
-    let searchText = "";
-    let promptFiles: Awaited<ReturnType<typeof readFilesForPrompt>> | null = null;
-    const fileBudget = Math.max(20_000, Math.floor(config.llm.maxContextChars * 0.5));
-    const issueText = `${issue.title}\n${issue.body ?? ""}`;
-
-    // Recipes are free, deterministic edits. They run before the model and
-    // only when the issue describes a lookup-style change.
+    // ── 3. deterministic recipe ───────────────────────────────────────────
     let recipeOutcome: RecipeOutcome | null = null;
-    if (options.recipes !== false && config.recipes.enabled) {
+    if (config.recipes.enabled) {
       recipeOutcome = await runRecipes(
         {
           root: workspace.root,
@@ -332,221 +296,31 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       );
     }
 
-    // Numbering stays honest when the recipe path skips four stages.
-    const stepAt = (index: number, message: string) =>
-      recipeOutcome ? log.stepAt(index, message, totalSteps) : log.step(message, totalSteps);
-
-    if (recipeOutcome) {
-      totalSteps = 7;
-      log.stepAt(3, "applying a deterministic recipe", totalSteps);
-      log.detail(`${recipeOutcome.id}: ${recipeOutcome.details[0] ?? recipeOutcome.title}`);
-      await recorder.save("recipe.json", recipeOutcome);
-      plan = {
-        feasibility: "fixable",
-        reason: recipeOutcome.reason,
-        summary: `${recipeOutcome.title}: ${recipeOutcome.reason}`,
-        rootCause: "",
-        approach: recipeOutcome.plan,
-        filesToRead: [],
-        searchQueries: [],
-        testPlan: testPlan.command ?? "",
-        confidence: 1,
-        risks: [],
-      };
-      finalPatch = {
-        edits: [],
-        newFiles: [],
-        commitMessage: recipeOutcome.commitMessage,
-        prTitle: recipeOutcome.prTitle,
-        prBody: recipeOutcome.prBody,
-        testsAdded: false,
-        confidence: 1,
-        notes: `deterministic recipe ${recipeOutcome.id}`,
-      };
-      applied = {
-        files: [],
-        changedPaths: recipeOutcome.changedPaths,
-        totalReplacements: 0,
-        warnings: [],
-      };
-      await recorder.save("applied.json", applied);
-      log.detail(`${applied.changedPaths.length} file(s) changed without a model call`);
-    } else {
-      log.step("searching the codebase", totalSteps);
-      const initialQueries = [
-        ...quotedIdentifiers(issueText),
-        ...extractKeywords(issueText, 10),
-      ].slice(0, 10);
-      const initialSearch = await searchRepository(workspace.root, initialQueries, {
-        maxPerQuery: 8,
-        signal: options.signal,
-      });
-      const searchGroups = new Map<string, SearchGroup>(initialSearch.map((group) => [group.query, group]));
-      log.detail(`searched ${initialQueries.length} term(s); ${countHits(initialSearch)} match(es)`);
-
-      log.step("planning the fix", totalSteps);
-      issueBrief = buildIssueBrief({
-        repo,
-        issue,
-        comments: bundle.comments,
-        testPlan,
-        commitStyle,
-      });
-      const repoContext = buildRepoContext(map);
-      compactRepoContext = buildRepoContext(map, { includeTree: false });
-      const plannerPrompt = buildPlannerUser({
-        issueBrief,
-        repoContext,
-        searchResults: formatSearchResults([...searchGroups.values()], 12_000),
-        recentCommits: commitStyle.examples.map((subject) => `- ${subject}`).join("\n"),
-        guidance: config.guidance,
-      });
-      await recorder.save("plan-prompt.txt", plannerPrompt);
-      const planResponse = await llm.completeJson(
-        {
-          system: PLANNER_SYSTEM,
-          messages: [{ role: "user", content: plannerPrompt }],
-          maxTokens: Math.min(4_096, config.llm.maxTokens),
-          temperature: Math.min(0.2, config.llm.temperature),
-          signal: options.signal,
-          task: "plan",
-        },
-        plannerSchema,
-        { attempts: 2 },
-      );
-      plan = planResponse.value;
-      await recorder.save("plan.json", plan);
-      log.detail(`plan: ${plan.feasibility} (confidence ${plan.confidence.toFixed(2)})`);
-
-      if (plan.feasibility !== "fixable") {
-        const reason = `planner marked the issue ${plan.feasibility}: ${plan.reason || plan.summary}`;
-        log.warn(reason);
-        outcome = { status: "skipped", reason };
-        await recordState("skipped", { reason });
-        await recorder.finish("skipped", { notes: [reason] });
-        return { status: "skipped", runId, runDir, issue: issueInfo, reason };
+    if (!recipeOutcome) {
+      // There is no model to fall back on, so stop before spending time on
+      // verification rather than opening an empty pull request.
+      const reason = config.recipes.enabled
+        ? "no deterministic recipe matched this issue"
+        : "recipes are disabled in ossfix.config.yaml";
+      log.warn(reason);
+      log.detail("ossfix applies deterministic recipes only and did not change anything.");
+      if (!config.recipes.enabled) {
+        log.detail("Re-enable recipes.enabled in ossfix.config.yaml to run them.");
+      } else if (config.recipes.only.length > 0) {
+        log.detail(`recipes.only currently allows: ${config.recipes.only.join(", ")}`);
       }
-      if (plan.confidence < config.fix.minConfidence && !options.force) {
-        const reason = `planner confidence ${plan.confidence.toFixed(2)} is below the threshold ${config.fix.minConfidence}`;
-        log.warn(reason);
-        outcome = { status: "skipped", reason };
-        await recordState("skipped", { reason });
-        await recorder.finish("skipped", { notes: [reason] });
-        return { status: "skipped", runId, runDir, issue: issueInfo, reason };
-      }
-
-      // Follow-up searches suggested by the planner.
-      const newQueries = plan.searchQueries.filter((query) => !searchGroups.has(query)).slice(0, 6);
-      if (newQueries.length > 0) {
-        const extra = await searchRepository(workspace.root, newQueries, {
-          maxPerQuery: 8,
-          signal: options.signal,
-        });
-        for (const group of extra) searchGroups.set(group.query, group);
-      }
-
-      // ── 4. select files and generate the patch ─────────────────────────────
-      log.step("reading relevant files", totalSteps);
-      const selectedFiles = selectFiles({
-        map,
-        plan,
-        searchGroups: [...searchGroups.values()],
-        maxFiles: config.llm.maxFilesToRead,
-      });
-      const fileBundle = await readFilesForPrompt(workspace.root, selectedFiles, {
-        maxFileChars: config.llm.maxFileChars,
-        maxTotalChars: fileBudget,
-        signal: options.signal,
-      });
-      promptFiles = fileBundle;
-      if (fileBundle.files.length === 0) {
-        throw new UserError("Could not read any relevant repository files for this issue", {
-          hint: "The planner may have chosen invalid paths. Try a different model or issue.",
-        });
-      }
-      log.detail(`read ${fileBundle.files.length} file(s), ${fileBundle.skipped.length} skipped by budget`);
-      await recorder.save("selected-files.json", {
-        requested: selectedFiles,
-        read: fileBundle.files.map((file) => file.path),
-        skipped: fileBundle.skipped,
-        planFiles: plan.filesToRead,
-      });
-
-      searchText = formatSearchResults([...searchGroups.values()], 12_000);
-      const patchPrompt = buildPatchUser({
-        issueBrief,
-        plan,
-        repoContext: compactRepoContext,
-        files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
-        searchResults: searchText,
-        guidance: config.guidance,
-        attempt: 1,
-      });
-      await recorder.save("patch-prompt.txt", patchPrompt);
-
-      const patch = await generatePatch(llm, {
-        system: PATCH_SYSTEM,
-        prompt: patchPrompt,
-        signal: options.signal,
-        task: "patch",
-        maxTokens: config.llm.maxTokens,
-      });
-      await recorder.save("patch.json", patch);
-      if (patch.confidence < 0.15 && !options.force) {
-        throw new UserError(`Model patch confidence is very low (${patch.confidence.toFixed(2)}); refusing to apply`);
-      }
-
-      log.step("applying the patch", totalSteps);
-      finalPatch = patch;
-      for (let applyAttempt = 1; ; applyAttempt++) {
-        try {
-          applied = await applyPatchPlan(
-            { edits: finalPatch.edits, newFiles: finalPatch.newFiles },
-            {
-              root: workspace.root,
-              denyPaths: config.fix.denyPaths,
-              allowPaths: config.fix.allowPaths,
-              maxFilesChanged: config.fix.maxFilesChanged,
-              maxNewFiles: config.fix.maxNewFiles,
-              signal: options.signal,
-            },
-          );
-          break;
-        } catch (error) {
-          const recoverable =
-            applyAttempt < 2 && error instanceof UserError && /^Patch rejected:/m.test(error.message);
-          if (!recoverable) throw error;
-          await recorder.save(`patch-apply-error-${applyAttempt}.txt`, errorMessage(error));
-          log.warn(`patch could not be applied; asking the model for a corrected patch`);
-          const correctedPrompt = buildPatchUser({
-            issueBrief,
-            plan,
-            repoContext: compactRepoContext,
-            files: formatFileBundle(fileBundle.files, Math.floor(config.llm.maxContextChars * 0.55)),
-            searchResults: searchText,
-            guidance: config.guidance,
-            attempt: 2,
-            previousFeedback:
-              `${errorMessage(error)}\n\nRe-read the file contents above. Every "find" block must be an exact, contiguous excerpt that occurs exactly once.`,
-          });
-          await recorder.save("patch-prompt-corrected.txt", correctedPrompt);
-          finalPatch = await generatePatch(llm, {
-            system: PATCH_SYSTEM,
-            prompt: correctedPrompt,
-            signal: options.signal,
-            task: "patch-correction",
-            maxTokens: config.llm.maxTokens,
-          });
-          await recorder.save("patch-corrected.json", finalPatch);
-        }
-      }
-      log.detail(`${applied.changedPaths.length} file(s), ${applied.totalReplacements} replacement(s)`);
-      await recorder.save("applied.json", applied);
-      for (const warning of applied.warnings) log.warn(warning);
+      outcome = { status: "skipped", reason };
+      await recordState("skipped", { reason });
+      await recorder.finish("skipped", { notes: [reason] });
+      return { status: "skipped", runId, runDir, issue: issueInfo, reason, claimUrl: claim?.commentUrl };
     }
 
-    // ── 5. verify, repair, verify ─────────────────────────────────────────
-    stepAt(4, "verifying the change");
+    log.step("applying a deterministic recipe", totalSteps);
+    log.detail(`${recipeOutcome.id}: ${recipeOutcome.details[0] ?? recipeOutcome.title}`);
+    await recorder.save("recipe.json", recipeOutcome);
+
+    // ── 4. verify the change ──────────────────────────────────────────────
+    log.step("verifying the change", totalSteps);
     verification = await runVerification({
       deps,
       workspace,
@@ -558,83 +332,8 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     logVerification(log, verification);
     await saveVerification(recorder, verification);
 
-    let attempt = 1;
-    while (verification.status === "failed" && attempt < maxAttempts && !recipeOutcome) {
-      attempt++;
-      log.step(`repairing after failed verification (attempt ${attempt}/${maxAttempts})`, totalSteps);
-      const currentDiff = await diffText(workspace.root, workspace.baseSha, options.signal);
-      const stat = await diffStat(workspace.root, workspace.baseSha, options.signal);
-      const repairFiles = uniquePaths([...stat.files, ...(promptFiles?.files ?? []).map((file) => file.path)]).slice(
-        0,
-        config.llm.maxFilesToRead,
-      );
-      const current = await readFilesForPrompt(workspace.root, repairFiles, {
-        maxFileChars: config.llm.maxFileChars,
-        maxTotalChars: fileBudget,
-        signal: options.signal,
-      });
-      const repairPrompt = buildRepairUser({
-        issueBrief,
-        plan,
-        diff: currentDiff,
-        files: formatFileBundle(current.files, Math.floor(config.llm.maxContextChars * 0.5)),
-        verificationOutput: [verification.output, verification.installOutput].filter(Boolean).join("\n"),
-        verificationCommand: verification.command ?? testPlan.command ?? "(unknown)",
-        attempt,
-        maxAttempts,
-      });
-      await recorder.save(`repair-${attempt}-prompt.txt`, repairPrompt);
-      const repair = await llm.completeJson(
-        {
-          system: REPAIR_SYSTEM,
-          messages: [{ role: "user", content: repairPrompt }],
-          maxTokens: config.llm.maxTokens,
-          signal: options.signal,
-          task: `repair-${attempt}`,
-        },
-        repairSchema,
-        {
-          attempts: 2,
-          validate: (value) =>
-            value.environmental || isSubstantivePatch(value) ? null : "no edits were proposed and environmental is false",
-        },
-      );
-      await recorder.save(`repair-${attempt}.json`, repair.value);
-      if (repair.value.environmental) {
-        log.warn(`Model reports an environmental failure: ${repair.value.diagnosis || "unknown"}`);
-        await recorder.save("environmental.txt", repair.value.diagnosis);
-        break;
-      }
-      if (!isSubstantivePatch(repair.value)) {
-        log.warn("Repair produced no further changes");
-        break;
-      }
-      log.detail(`repair diagnosis: ${truncate(repair.value.diagnosis || "not provided", 300)}`);
-      await applyPatchPlan(
-        { edits: repair.value.edits, newFiles: repair.value.newFiles },
-        {
-          root: workspace.root,
-          denyPaths: config.fix.denyPaths,
-          allowPaths: config.fix.allowPaths,
-          maxFilesChanged: config.fix.maxFilesChanged,
-          maxNewFiles: config.fix.maxNewFiles,
-          signal: options.signal,
-        },
-      );
-      verification = await runVerification({
-        deps,
-        workspace,
-        testPlan,
-        skip: options.skipTests,
-        signal: options.signal,
-        logger: log,
-      });
-      logVerification(log, verification);
-      await saveVerification(recorder, verification);
-    }
-
-    // ── 6. diff sanity ────────────────────────────────────────────────────
-    stepAt(5, "checking the final diff");
+    // ── 5. diff sanity ────────────────────────────────────────────────────
+    log.step("checking the final diff", totalSteps);
     diff = await diffStat(workspace.root, workspace.baseSha, options.signal);
     if (diff.filesChanged === 0) {
       throw new UserError("The patch produced no file changes");
@@ -682,11 +381,11 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       });
     }
 
-    // ── 7. commit ─────────────────────────────────────────────────────────
-    stepAt(6, "committing the change");
+    // ── 6. commit ─────────────────────────────────────────────────────────
+    log.step("committing the change", totalSteps);
     const identity = resolveIdentity(deps);
     const signoff = shouldSignoff(config, map.contributing);
-    const message = normaliseCommitMessage(finalPatch.commitMessage, issue.title, commitStyle);
+    const message = normaliseCommitMessage(recipeOutcome.commitMessage, issue.title, commitStyle);
     const commit = await commitAll(
       workspace.root,
       message,
@@ -699,13 +398,13 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     recorder.update({ commit: commit.shortSha });
     log.detail(`${commit.shortSha} ${commit.subject}`);
 
-    // ── 8. publish or dry-run ─────────────────────────────────────────────
-    const prTitle = normalisePrTitle(finalPatch.prTitle, issue.title);
+    // ── 7. publish or dry-run ─────────────────────────────────────────────
+    const prTitle = normalisePrTitle(recipeOutcome.prTitle, issue.title);
     const prBody = buildPrBody({
-      modelBody: finalPatch.prBody,
-      issueTitle: issue.title,
+      body: recipeOutcome.prBody,
+      summary: recipeOutcome.title,
+      steps: recipeOutcome.plan,
       issueNumber: issue.number,
-      plan,
       verification,
       config,
       login: deps.login,
@@ -713,7 +412,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
     });
 
     if (!options.publish) {
-      stepAt(7, "dry run complete");
+      log.step("dry run complete", totalSteps);
       outcome = { status: "dry-run" };
       await recordState("fixed", { branch: workspace.branch });
       await recorder.finish("dry-run", {
@@ -740,7 +439,7 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       };
     }
 
-    stepAt(7, "publishing the pull request");
+    log.step("publishing the pull request", totalSteps);
     await assertPublishBudget({ client, config, login: deps.login, stateDir, logger: log });
     const target = await resolvePushTarget({
       client,
@@ -870,7 +569,6 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       prNumber: pr.number,
       draft: Boolean(pr.draft),
       verification: verificationSummary(verification),
-      usage: llm.getUsage(),
     });
     return {
       status: "published",
@@ -920,73 +618,6 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       await cleanupWorkspace(workspace.root, keep, log);
     }
   }
-}
-
-function countHits(groups: SearchGroup[]): number {
-  return groups.reduce((sum, group) => sum + group.hits.length, 0);
-}
-
-function quotedIdentifiers(text: string): string[] {
-  const values: string[] = [];
-  for (const match of text.matchAll(/`([^`\n]{3,80})`/g)) {
-    const value = match[1]?.trim();
-    if (value && !value.includes(" ")) values.push(value);
-  }
-  for (const match of text.matchAll(/(?:Error|Exception|TypeError|ValueError|ReferenceError)[:\s]+([A-Za-z0-9_.]+)/g)) {
-    if (match[1]) values.push(match[1]);
-  }
-  return [...new Set(values)].slice(0, 5);
-}
-
-function selectFiles(input: {
-  map: Awaited<ReturnType<typeof buildRepoMap>>;
-  plan: PlannerOutput;
-  searchGroups: SearchGroup[];
-  maxFiles: number;
-}): string[] {
-  const existing = new Set(input.map.files);
-  const lower = new Map(input.map.files.map((file) => [file.toLowerCase(), file]));
-  const chosen: string[] = [];
-  const add = (file: string | undefined) => {
-    if (!file || chosen.length >= input.maxFiles) return;
-    if (!isTextSourcePath(file)) return;
-    if (!existing.has(file) && !lower.has(file.toLowerCase())) return;
-    const canonical = existing.has(file) ? file : lower.get(file.toLowerCase())!;
-    if (!chosen.includes(canonical)) chosen.push(canonical);
-  };
-  for (const file of input.plan.filesToRead) add(file);
-  for (const group of input.searchGroups) {
-    for (const hit of group.hits.slice(0, 3)) add(hit.path);
-  }
-  for (const file of importantFiles(input.map, input.maxFiles)) add(file);
-  return chosen.slice(0, input.maxFiles);
-}
-
-async function generatePatch(
-  llm: LlmClient,
-  input: {
-    system: string;
-    prompt: string;
-    signal?: AbortSignal;
-    task: string;
-    maxTokens: number;
-  },
-): Promise<PatchOutput> {
-  const response = await llm.completeJson(
-    {
-      system: input.system,
-      messages: [{ role: "user", content: input.prompt }],
-      maxTokens: input.maxTokens,
-      signal: input.signal,
-      task: input.task,
-    },
-    patchSchema,
-    {
-      attempts: 2,
-      validate: (value) => (isSubstantivePatch(value) ? null : "the response contains no edits or new files"),
-    },
-  );
-  return response.value;
 }
 
 async function runVerification(input: {
@@ -1089,32 +720,25 @@ function normalisePrTitle(raw: string, issueTitle: string): string {
 }
 
 function buildPrBody(input: {
-  modelBody: string;
-  issueTitle: string;
+  body?: string;
+  summary: string;
+  steps: string[];
   issueNumber: number;
-  plan: PlannerOutput;
   verification: VerificationResult;
   config: Config;
   login: string;
   repoFullName: string;
 }): string {
-  const { modelBody, issueNumber, plan, verification, config, login } = input;
-  let body = (modelBody ?? "").trim();
+  const { issueNumber, verification, config, login } = input;
+  let body = (input.body ?? "").trim();
   if (!body) {
-    body = [
-      "## Summary",
-      plan.summary || input.issueTitle,
-      "",
-      "## Changes",
-      ...plan.approach.map((step) => `- ${step}`),
-      plan.rootCause ? `\nRoot cause: ${plan.rootCause}` : "",
-    ]
+    body = ["## Summary", input.summary, "", "## Changes", ...input.steps.map((step) => `- ${step}`)]
       .filter(Boolean)
       .join("\n");
   }
 
   body = body.replace(/\r\n/g, "\n");
-  const fixesPattern = new RegExp(`(fixes|closes|resolves)\\s+#${issueNumber}\\b`, "i");
+  const fixesPattern = new RegExp(`(fixes|closes|resolves)\s+#${issueNumber}\b`, "i");
   if (!fixesPattern.test(body)) {
     body = `${body}\n\nFixes #${issueNumber}`;
   }
@@ -1135,7 +759,7 @@ function buildPrBody(input: {
   body = `${body}\n\n${verificationBlock}`;
 
   if (config.pr.footer.trim()) {
-    const footer = config.pr.footer.replace(/\{login\}/g, login).replace(/\{repo\}/g, input.repoFullName);
+    const footer = config.pr.footer.replace(/{login}/g, login).replace(/{repo}/g, input.repoFullName);
     body = `${body}\n\n---\n${footer}`;
   }
   return truncate(body.trim(), 60_000);
@@ -1237,6 +861,3 @@ export function addedLines(diff: string): string {
     .join("\n");
 }
 
-function uniquePaths(paths: string[]): string[] {
-  return [...new Set(paths)];
-}

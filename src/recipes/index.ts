@@ -25,8 +25,8 @@ export interface RunRecipesOptions {
 }
 
 /**
- * Try each applicable recipe until one produces a change. Recipes never call
- * the model and never touch the network, so a hit costs nothing.
+ * Try each applicable recipe until one produces a change. Recipes never touch
+ * the network and never generate code, so a hit costs nothing.
  */
 export async function runRecipes(
   ctx: RecipeContext,

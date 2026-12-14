@@ -1,8 +1,7 @@
-import { REVIEW_SYSTEM, buildReviewUser, buildIssueBrief } from "../llm/prompts.js";
-import { reviewSchema, type ReviewOutput } from "../llm/schemas.js";
 import type { GithubPullRequestFile } from "../github/types.js";
 import type { Runtime } from "../runtime.js";
 import { RunRecorder } from "../state/runs.js";
+import { scanForSecrets } from "../util/secrets.js";
 import { parsePrRef, truncate } from "../util/text.js";
 
 export interface ReviewOptions {
@@ -11,6 +10,26 @@ export interface ReviewOptions {
   /** Post the review summary as a PR comment. */
   post?: boolean;
   signal?: AbortSignal;
+}
+
+export type ReviewSeverity = "critical" | "major" | "minor" | "nit";
+export type ReviewVerdict = "approve" | "comment" | "request-changes";
+
+export interface ReviewFinding {
+  severity: ReviewSeverity;
+  title: string;
+  detail?: string;
+  suggestion?: string;
+  path?: string;
+  line?: number;
+}
+
+export interface ReviewOutput {
+  verdict: ReviewVerdict;
+  summary: string;
+  findings: ReviewFinding[];
+  testGaps: string[];
+  positives: string[];
 }
 
 export interface ReviewResult {
@@ -24,7 +43,150 @@ export interface ReviewResult {
   runDir: string;
 }
 
-/** Review an existing pull request: fetch its diff, reason about it, optionally comment. */
+export interface ReviewInput {
+  title: string;
+  body: string;
+  files: Array<Pick<GithubPullRequestFile, "filename" | "status" | "additions" | "deletions" | "patch">>;
+}
+
+const TEST_FILE = /(^|\/)(tests?|__tests__|spec|specs)\/|\.(test|spec)\.[a-z]+$|_test\.[a-z]+$|test_[^/]+\.py$/i;
+const DOC_FILE = /\.(md|mdx|rst|txt|adoc)$|(^|\/)(docs?|documentation)\//i;
+const SOURCE_FILE =
+  /\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|cs|c|h|cc|cpp|hpp|php|swift|scala|sh|sql|vue|svelte|astro)$/i;
+
+function addedLines(patch: string | undefined): string[] {
+  if (!patch) return [];
+  return patch
+    .split("\n")
+    .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
+    .map((line) => line.slice(1));
+}
+
+/** Review a PR from its diff and description alone, with fixed, explainable rules. */
+export function reviewDiff(input: ReviewInput): ReviewOutput {
+  const findings: ReviewFinding[] = [];
+  const testGaps: string[] = [];
+  const positives: string[] = [];
+
+  const sourceFiles = input.files.filter((file) => SOURCE_FILE.test(file.filename) && !TEST_FILE.test(file.filename));
+  const testFiles = input.files.filter((file) => TEST_FILE.test(file.filename));
+  const totalChanges = input.files.reduce((sum, file) => sum + file.additions + file.deletions, 0);
+
+  const added: Array<{ path: string; line: string }> = [];
+  for (const file of input.files) {
+    for (const line of addedLines(file.patch)) added.push({ path: file.filename, line });
+  }
+  const addedText = added.map((entry) => entry.line).join("\n");
+
+  const secrets = scanForSecrets(addedText);
+  if (secrets.length > 0) {
+    findings.push({
+      severity: "critical",
+      title: `possible secret(s) added: ${secrets.map((finding) => finding.rule).join(", ")}`,
+      detail: "The added lines match credential patterns. Nobody should merge this until the values are removed and rotated.",
+      suggestion: "Drop the literal, load it from the environment, and rotate the exposed credential.",
+    });
+  }
+
+  if (/^(<{7}|>{7})/m.test(addedText)) {
+    findings.push({
+      severity: "critical",
+      title: "merge conflict markers in the diff",
+      suggestion: "Resolve the conflict before review.",
+    });
+  }
+
+  const focused = added.filter((entry) => /\.(only|skip)\(|@pytest\.mark\.(only|skip)\b|(?:describe|it|test)\.only\(/.test(entry.line));
+  if (focused.length > 0) {
+    findings.push({
+      severity: "major",
+      title: `focused or skipped test(s) added in ${focused.length} place(s)`,
+      detail: focused.slice(0, 3).map((entry) => `${entry.path}: ${truncate(entry.line.trim(), 80)}`).join("\n"),
+      suggestion: "Remove `.only`/`.skip` so the whole suite runs.",
+    });
+  }
+
+  const debugLines = added.filter((entry) =>
+    /\bconsole\.(log|debug|trace)\(|\bdebugger\b|\bbinding\.pry\b|\bdbg!\(|\bdd\(|\bvar_dump\(/.test(entry.line),
+  );
+  if (debugLines.length > 0) {
+    findings.push({
+      severity: "minor",
+      title: `debug statement(s) left in ${debugLines.length} line(s)`,
+      detail: debugLines.slice(0, 3).map((entry) => `${entry.path}: ${truncate(entry.line.trim(), 80)}`).join("\n"),
+      suggestion: "Remove the debugging output or route it through the project logger.",
+    });
+  }
+
+  const todos = added.filter((entry) => /\b(TODO|FIXME|XXX)\b/.test(entry.line));
+  if (todos.length > 0) {
+    findings.push({
+      severity: "nit",
+      title: `${todos.length} new TODO/FIXME comment(s)`,
+      detail: todos.slice(0, 3).map((entry) => `${entry.path}: ${truncate(entry.line.trim(), 80)}`).join("\n"),
+    });
+  }
+
+  if (!linkedIssueNumber(input.body)) {
+    findings.push({
+      severity: "minor",
+      title: "the PR does not link an issue",
+      suggestion: "Add `Fixes #<number>` so the issue closes on merge.",
+    });
+  }
+
+  if (input.body.replace(/\s+/g, " ").trim().length < 30) {
+    findings.push({
+      severity: "minor",
+      title: "the PR description is empty or very short",
+      suggestion: "Describe what changed and how it was verified.",
+    });
+  }
+
+  if (totalChanges > 800 || input.files.length > 30) {
+    findings.push({
+      severity: "major",
+      title: `large change: ${input.files.length} file(s), ${totalChanges} added/removed lines`,
+      suggestion: "Split the work into smaller PRs so it can be reviewed safely.",
+    });
+  }
+
+  if (sourceFiles.length > 0 && testFiles.length === 0) {
+    testGaps.push("source files changed but no test file was added or updated");
+  }
+  if (testFiles.length > 0) positives.push("tests were added or updated");
+  if (totalChanges > 0 && totalChanges <= 300) positives.push(`diff stays reviewable (${totalChanges} line(s))`);
+  if (linkedIssueNumber(input.body)) positives.push("the PR links its issue");
+  if (secrets.length === 0 && debugLines.length === 0) positives.push("no credentials or debug statements in the added lines");
+  if (input.files.every((file) => DOC_FILE.test(file.filename)) && input.files.length > 0) {
+    positives.push("documentation-only change");
+  }
+
+  const critical = findings.filter((finding) => finding.severity === "critical");
+  const verdict: ReviewVerdict = critical.length > 0 ? "request-changes" : "comment";
+  const counts = `${findings.length} finding(s)${critical.length > 0 ? `, ${critical.length} critical` : ""}`;
+  const summary =
+    findings.length === 0
+      ? "No rule-based problems found. This is not an approval — a maintainer still needs to read the change."
+      : `${counts}. ${findings[0]!.title}.`;
+
+  return {
+    verdict,
+    summary,
+    findings: findings.sort((a, b) => severityRank(b.severity) - severityRank(a.severity)),
+    testGaps,
+    positives,
+  };
+}
+
+function severityRank(severity: ReviewSeverity): number {
+  return { critical: 3, major: 2, minor: 1, nit: 0 }[severity];
+}
+
+/**
+ * Review an existing pull request: fetch its diff, apply the rule set, and
+ * optionally post the result. No model is called.
+ */
 export async function reviewPullRequest(options: ReviewOptions): Promise<ReviewResult> {
   const { runtime } = options;
   const logger = runtime.logger.child("review");
@@ -38,56 +200,25 @@ export async function reviewPullRequest(options: ReviewOptions): Promise<ReviewR
   try {
     logger.info(`Reviewing ${repoFullName}#${number}`);
     const pr = await runtime.client.getPullRequest(owner, repo, number, options.signal);
-    const repository = await runtime.client.getRepository(owner, repo, options.signal);
     const files = await runtime.client.listPullRequestFiles(owner, repo, number, {
       maxPages: 3,
       signal: options.signal,
     });
     logger.step("collecting the diff", 3);
-    const diffText = formatFiles(files, runtime.config.llm.maxContextChars);
     logger.detail(`${files.length} file(s), ${pr.additions ?? "?"} additions, ${pr.deletions ?? "?"} deletions`);
 
-    let issueBrief: string | undefined;
-    const issueNumber = linkedIssueNumber(pr.body);
-    if (issueNumber) {
-      try {
-        const issue = await runtime.client.getIssue(owner, repo, issueNumber, options.signal);
-        issueBrief = buildIssueBrief({
-          repo: repository,
-          issue,
-          comments: [],
-        });
-      } catch (error) {
-        logger.debug(`could not load linked issue #${issueNumber}: ${(error as Error).message}`);
-      }
-    }
-
-    logger.step("reviewing the change", 3);
-    const llm = runtime.createLlm({ signal: options.signal });
-    const response = await llm.completeJson(
-      {
-        system: REVIEW_SYSTEM,
-        messages: [
-          {
-            role: "user",
-            content: buildReviewUser({
-              repo: repoFullName,
-              prTitle: pr.title,
-              prBody: pr.body ?? "",
-              changedFiles: diffText,
-              issueBrief,
-            }),
-          },
-        ],
-        maxTokens: runtime.config.llm.maxTokens,
-        temperature: 0.1,
-        signal: options.signal,
-        task: "review",
-      },
-      reviewSchema,
-      { attempts: 2 },
-    );
-    const review = response.value;
+    logger.step("checking the change", 3);
+    const review = reviewDiff({
+      title: pr.title,
+      body: pr.body ?? "",
+      files: files.map((file) => ({
+        filename: file.filename,
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        patch: file.patch,
+      })),
+    });
     await recorder.save("pr.json", {
       repo: repoFullName,
       number,
@@ -98,7 +229,7 @@ export async function reviewPullRequest(options: ReviewOptions): Promise<ReviewR
       deletions: pr.deletions,
       files: files.map((file) => ({ filename: file.filename, status: file.status, additions: file.additions, deletions: file.deletions })),
     });
-    await recorder.save("diff.patch", diffText);
+    await recorder.save("diff.patch", formatFiles(files, 60_000));
     await recorder.save("review.json", review);
 
     let postedCommentUrl: string | undefined;
@@ -182,7 +313,7 @@ export function renderReviewMarkdown(review: ReviewOutput, prTitle: string): str
     lines.push("", "### What looks good", "");
     for (const positive of review.positives) lines.push(`- ${positive}`);
   }
-  lines.push("", "_Automated review by ossfix. Verify before acting on it._");
+  lines.push("", "_Automated review by ossfix's rule set. Verify before acting on it._");
   return lines.join("\n");
 }
 
@@ -195,7 +326,7 @@ function printReview(logger: Runtime["logger"], review: ReviewOutput, postedComm
       review.findings.map((finding) => [
         finding.severity,
         finding.path ? `${finding.path}${finding.line ? `:${finding.line}` : ""}` : "-",
-        truncate(finding.title || finding.detail, 60),
+        truncate(finding.title || finding.detail || "", 60),
       ]),
     );
   }

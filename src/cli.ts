@@ -42,7 +42,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
   program
     .name("ossfix")
     .description(
-      "Find open-source issues, fix them with an LLM, verify with the repository's tests, and open pull requests.",
+      "Find open-source issues that match a deterministic recipe, verify the change with the repository's tests, and open pull requests.",
     )
     .version(VERSION, "-V, --version", "print the version")
     .helpOption("-h, --help", "show help")
@@ -93,13 +93,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         .option("--allow-assigned", "work on issues that already have an assignee")
         .option("--skip-tests", "skip verification entirely (dry runs only)")
         .option("--test-command <command>", "override the detected test command")
-        .option("--max-attempts <count>", "maximum patch/repair attempts", positiveInt)
         .option("--keep-workspace", "keep the cloned workspace for inspection")
         .option("--claim", "post a claim comment before starting")
         .option("--claim-hours <hours>", "how long to hold the claim", positiveInt)
         .option("--label-size", "add a size: S/M/L/XL label to the pull request")
-        .option("--label-track", "add labels from pr.labelTracks to the pull request")
-        .option("--no-recipes", "skip deterministic recipes and always use the model");
+        .option("--label-track", "add labels from pr.labelTracks to the pull request");
 
     // ── init ────────────────────────────────────────────────────────────────
     program
@@ -114,15 +112,13 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     // ── doctor ──────────────────────────────────────────────────────────────
     program
       .command("doctor")
-      .description("check Node, git, credentials, GitHub access and the LLM connection")
-      .option("--no-llm", "skip the LLM connectivity ping")
-      .action(async (options: { llm?: boolean }) => {
+      .description("check Node, git, credentials and GitHub access")
+      .action(async () => {
         const result = await runDoctor({
           cwd: cwd(),
           configPath: configPath(),
           logger: logger(),
           signal: controller.signal,
-          checkLlm: options.llm !== false,
         });
         if (globals().json) {
           printJson({ ok: result.ok, login: result.login, checks: result.checks });
@@ -171,7 +167,6 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         const result = await fixIssue(
           {
             client: runtime.client,
-            llm: runtime.createLlm({ signal: controller.signal }),
             config: runtime.config,
             cwd: runtime.cwd,
             stateDir: runtime.stateDir,
@@ -188,13 +183,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             allowAssigned: options.allowAssigned,
             skipTests: options.skipTests,
             testCommand: options.testCommand,
-            maxAttempts: options.maxAttempts,
             keepWorkspace: options.keepWorkspace,
             claim: options.claim,
             claimHours: options.claimHours,
             labelSize: options.labelSize,
             labelTrack: options.labelTrack,
-            recipes: options.recipes,
             signal: controller.signal,
           },
         );
@@ -227,13 +220,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         allowAssigned: options.allowAssigned,
         skipTests: options.skipTests,
         testCommand: options.testCommand,
-        maxAttempts: options.maxAttempts,
         keepWorkspace: options.keepWorkspace,
         claim: options.claim,
         claimHours: options.claimHours,
         labelSize: options.labelSize,
         labelTrack: options.labelTrack,
-        recipes: options.recipes,
         signal: controller.signal,
       });
       if (globals().json) printJson(summary);
@@ -244,10 +235,9 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       .command("triage")
       .description("classify issues and suggest labels or a reply")
       .argument("<issues...>", "owner/repo#number references")
-      .option("--deep", "clone the repository for code-aware triage")
       .option("--comment", "post the suggested comment on the issue")
       .option("--apply-labels", "apply the suggested labels")
-      .action(async (issues: string[], options: { deep?: boolean; comment?: boolean; applyLabels?: boolean }) => {
+      .action(async (issues: string[], options: { comment?: boolean; applyLabels?: boolean }) => {
         const runtime = await createRuntime({ cwd: cwd(), configPath: configPath(), logger: logger(), signal: controller.signal });
         applyConfigLogLevel(runtime.config.log.level, globals(), logger());
         const results = [];
@@ -258,7 +248,6 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
               await triageIssue({
                 runtime,
                 ref: issue,
-                deep: options.deep,
                 comment: options.comment,
                 applyLabels: options.applyLabels,
                 signal: controller.signal,
@@ -344,13 +333,11 @@ interface FixCliOptions {
   allowAssigned?: boolean;
   skipTests?: boolean;
   testCommand?: string;
-  maxAttempts?: number;
   keepWorkspace?: boolean;
   claim?: boolean;
   claimHours?: number;
   labelSize?: boolean;
   labelTrack?: boolean;
-  recipes?: boolean;
 }
 
 interface BatchCliOptions extends DiscoverCliOptions, FixCliOptions {

@@ -19,15 +19,12 @@ export interface RunMeta {
   prNumber?: number;
   draft?: boolean;
   status: RunStatus;
-  model?: string;
-  provider?: string;
   verification?: {
     status: string;
     command?: string;
     durationMs?: number;
     reason?: string;
   };
-  usage?: { inputTokens: number; outputTokens: number; calls: number };
   artifacts?: string[];
   notes?: string[];
   error?: string;
@@ -35,25 +32,22 @@ export interface RunMeta {
 
 /**
  * Write a self-contained artifact directory per attempt. This is the audit
- * trail: every prompt-visible input, patch, test result and PR decision.
+ * trail: the issue snapshot, recipe plan, diff, test results and PR decision.
  */
 export class RunRecorder {
   readonly id: string;
   readonly dir: string;
   private meta: RunMeta;
   private readonly artifacts = new Set<string>();
-  private readonly usageProvider?: () => RunMeta["usage"];
-
-  private constructor(id: string, dir: string, meta: RunMeta, usageProvider?: () => RunMeta["usage"]) {
+  private constructor(id: string, dir: string, meta: RunMeta) {
     this.id = id;
     this.dir = dir;
     this.meta = meta;
-    this.usageProvider = usageProvider;
   }
 
   static async create(
     baseDir: string,
-    options: { mode: RunMode; repo?: string; issueNumber?: number; title?: string; usageProvider?: () => RunMeta["usage"] },
+    options: { mode: RunMode; repo?: string; issueNumber?: number; title?: string },
   ): Promise<RunRecorder> {
     const now = new Date();
     const stamp = [
@@ -80,7 +74,6 @@ export class RunRecorder {
         status: "running",
         ...(options.repo ? { repo: options.repo } : {}),
       },
-      options.usageProvider,
     );
     await rec.persist();
     return rec;
@@ -126,10 +119,6 @@ export class RunRecorder {
 
   private async persist(): Promise<void> {
     this.meta.artifacts = [...this.artifacts].sort();
-    if (this.usageProvider) {
-      const usage = this.usageProvider();
-      if (usage) this.meta.usage = usage;
-    }
     await writeJson(path.join(this.dir, "meta.json"), this.meta);
   }
 }

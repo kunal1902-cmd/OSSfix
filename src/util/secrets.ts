@@ -54,7 +54,7 @@ export interface SecretFinding {
 }
 
 /**
- * Scan untrusted content (typically an LLM-produced patch) for credentials.
+ * Scan untrusted content (a repository diff or issue text) for credentials.
  * Deliberately stricter than `redact`: anything that smells like a key blocks
  * publication instead of being silently masked.
  */

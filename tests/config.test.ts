@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadConfig, resolveGithubToken, resolveLlm, workspaceRoot } from "../src/config.js";
+import { loadConfig, resolveGithubToken, workspaceRoot } from "../src/config.js";
 import { ConfigError } from "../src/util/errors.js";
 
 const dirs: string[] = [];
@@ -22,7 +22,7 @@ function clearEnv(...names: string[]): void {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
-  clearEnv("OSSFIX_LLM_MODEL", "OSSFIX_LLM_PROVIDER", "OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN");
+  clearEnv("OSSFIX_LOG_LEVEL", "OSSFIX_WORKSPACE_ROOT", "GH_TOKEN", "GITHUB_TOKEN");
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -31,7 +31,6 @@ describe("loadConfig", () => {
     const dir = await tempDir();
     const { config, path: configPath } = await loadConfig({ cwd: dir });
     expect(configPath).toBeNull();
-    expect(config.llm.provider).toBe("openai");
     expect(config.fix.branchPrefix).toBe("ossfix/");
     expect(config.discovery.labels).toContain("good first issue");
     expect(config.recipes.enabled).toBe(true);
@@ -45,9 +44,6 @@ describe("loadConfig", () => {
   it("merges a YAML file over defaults", async () => {
     const dir = await tempDir({
       "ossfix.config.yaml": [
-        "llm:",
-        "  provider: anthropic",
-        "  model: claude-test",
         "discovery:",
         "  minStars: 50",
         "  labels: []",
@@ -59,8 +55,6 @@ describe("loadConfig", () => {
     });
     const { config, path: configPath } = await loadConfig({ cwd: dir });
     expect(configPath).toContain("ossfix.config.yaml");
-    expect(config.llm.provider).toBe("anthropic");
-    expect(config.llm.model).toBe("claude-test");
     expect(config.discovery.minStars).toBe(50);
     expect(config.discovery.labels).toEqual([]);
     expect(config.fix.branchPrefix).toBe("bot/");
@@ -80,10 +74,10 @@ describe("loadConfig", () => {
   });
 
   it("applies environment overrides", async () => {
-    vi.stubEnv("OSSFIX_LLM_MODEL", "env-model");
-    const dir = await tempDir({ "ossfix.config.yaml": "llm:\n  model: file-model\n" });
+    vi.stubEnv("OSSFIX_LOG_LEVEL", "debug");
+    const dir = await tempDir({ "ossfix.config.yaml": "log: { level: warn }" });
     const { config } = await loadConfig({ cwd: dir });
-    expect(config.llm.model).toBe("env-model");
+    expect(config.log.level).toBe("debug");
   });
 
   it("honours an explicit config path", async () => {
@@ -92,34 +86,6 @@ describe("loadConfig", () => {
     const { config, path: configPath } = await loadConfig({ cwd: dir, configPath: "custom.yaml" });
     expect(config.log.level).toBe("debug");
     expect(configPath).toContain("custom.yaml");
-  });
-});
-
-describe("resolveLlm", () => {
-  it("resolves the OpenAI preset and key", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "sk-test-0123456789abcdef0123456789abcdef");
-    const dir = await tempDir();
-    const { config } = await loadConfig({ cwd: dir });
-    const llm = resolveLlm(config);
-    expect(llm.provider).toBe("openai");
-    expect(llm.model).toBe("gpt-4.1");
-    expect(llm.style).toBe("openai");
-    expect(llm.apiKey).toMatch(/^sk-test/);
-  });
-
-  it("fails clearly when the key is missing", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "");
-    const dir = await tempDir();
-    const { config } = await loadConfig({ cwd: dir });
-    expect(() => resolveLlm(config)).toThrow(/Missing LLM credential/);
-  });
-
-  it("does not require a key for ollama", async () => {
-    const dir = await tempDir({ "ossfix.config.yaml": "llm:\n  provider: ollama\n" });
-    const { config } = await loadConfig({ cwd: dir });
-    const llm = resolveLlm(config);
-    expect(llm.apiKey).toBeUndefined();
-    expect(llm.baseUrl).toContain("11434");
   });
 });
 

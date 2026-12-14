@@ -1,7 +1,7 @@
 {
   "name": "ossfix",
   "version": "0.1.0",
-  "description": "An autonomous open-source maintenance bot: discover issues, fix them, verify, and open pull requests.",
+  "description": "An autonomous open-source maintenance bot: discover issues, apply deterministic fixes, verify with tests, and open pull requests.",
   "type": "module",
   "license": "MIT",
   "bin": {

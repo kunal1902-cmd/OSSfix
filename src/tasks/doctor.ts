@@ -1,8 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { loadConfig, resolveGithubToken, resolveLlm, workspaceRoot, type Config } from "../config.js";
+import { loadConfig, resolveGithubToken, workspaceRoot, type Config } from "../config.js";
 import { GithubClient } from "../github/client.js";
-import { LlmClient } from "../llm/client.js";
 import { VERSION } from "../version.js";
 import { logger as defaultLogger, type Logger } from "../logger.js";
 import { errorMessage } from "../util/errors.js";
@@ -24,8 +23,6 @@ export interface DoctorOptions {
   configPath?: string;
   logger?: Logger;
   signal?: AbortSignal;
-  /** Ping the LLM provider (costs a few tokens). */
-  checkLlm?: boolean;
 }
 
 export interface DoctorResult {
@@ -201,37 +198,17 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     }
   }
 
-  // LLM
+  // Engine
   if (config) {
-    try {
-      const effective = resolveLlm(config);
-      add({
-        name: "LLM configuration",
-        status: "pass",
-        detail: `${effective.provider}/${effective.model} at ${effective.baseUrl}${effective.apiKeyEnv ? ` (key: ${effective.apiKeyEnv})` : ""}`,
-      });
-      if (options.checkLlm !== false) {
-        const llm = new LlmClient(effective, {
-          logger,
-          signal: options.signal,
-          tokenBudget: config.llm.maxTokensPerRun,
-        });
-        const started = Date.now();
-        const ping = await llm.ping(options.signal);
-        add({
-          name: "LLM connectivity",
-          status: "pass",
-          detail: `replied "${ping.text.slice(0, 40)}" in ${formatDuration(Date.now() - started)}`,
-        });
-      }
-    } catch (error) {
-      add({
-        name: "LLM configuration",
-        status: "fail",
-        detail: errorMessage(error),
-        hint: (error as { hint?: string }).hint ?? "Set llm.provider/model and the matching API key in .env.",
-      });
-    }
+    add({
+      name: "Fix engine",
+      status: config.recipes.enabled ? "pass" : "warn",
+      detail: config.recipes.enabled
+        ? `deterministic recipes only (${config.recipes.only.length > 0 ? config.recipes.only.join(", ") : "all"}); no model is used`
+        : "recipes are disabled, so `fix` will skip every issue until they are enabled",
+    });
+  } else {
+    add({ name: "Fix engine", status: "warn", detail: "config could not be loaded" });
   }
 
   const widths = { name: Math.max(...checks.map((check) => check.name.length), 4) };

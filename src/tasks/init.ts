@@ -35,21 +35,6 @@ github:
   # authorName: Your Name
   # authorEmail: you@example.com
 
-llm:
-  # openai | anthropic | openrouter | ollama | custom
-  provider: openai
-  # model: gpt-4.1
-  # baseUrl: https://api.openai.com/v1
-  # apiKeyEnv: OPENAI_API_KEY
-  temperature: 0.2
-  maxTokens: 8192
-  # Characters of repository context per call (raise for large-context models).
-  maxContextChars: 140000
-  maxFileChars: 28000
-  maxFilesToRead: 10
-  # Approximate hard budget per run.
-  maxTokensPerRun: 600000
-
 discovery:
   languages:
     - typescript
@@ -80,10 +65,7 @@ discovery:
 
 fix:
   branchPrefix: ossfix/
-  maxAttempts: 3
-  minConfidence: 0.3
   maxFilesChanged: 8
-  maxNewFiles: 3
   maxDiffLines: 600
   maxRepoSizeMb: 600
   skipAssigned: true
@@ -119,7 +101,7 @@ pr:
   # footer: "_Prepared with ossfix by @{login}. Please review carefully._"
   updateExisting: false
 
-# Deterministic fixers that run before the model (no tokens, fully reproducible).
+# Deterministic fixers. There is no model: an issue is only fixed when a recipe matches.
 recipes:
   enabled: true
   maxFiles: 40
@@ -148,9 +130,6 @@ workspace:
 
 log:
   level: info
-
-# Extra, repository-agnostic guidance appended to the fixer prompts.
-guidance: ""
 `;
 
 const ENV_TEMPLATE = `# Copy to .env and fill in the values you use.
@@ -159,15 +138,7 @@ const ENV_TEMPLATE = `# Copy to .env and fill in the values you use.
 # pull-request/contents write access. Classic tokens need the "repo" scope.
 GITHUB_TOKEN=
 
-# Pick one provider and set its key. Ollama needs no key.
-OPENAI_API_KEY=
-# ANTHROPIC_API_KEY=
-# OPENROUTER_API_KEY=
-# LLM_API_KEY=
-
 # Optional overrides
-# OSSFIX_LLM_PROVIDER=openai
-# OSSFIX_LLM_MODEL=gpt-4.1
 # OSSFIX_LOG_LEVEL=info
 # OSSFIX_CONFIG=./ossfix.config.yaml
 `;
@@ -208,7 +179,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   }
 
   logger.success(`Created ${path.relative(cwd, configPath)}`);
-  logger.detail("Next: put GITHUB_TOKEN and an LLM key in .env, then run `ossfix doctor`.");
+  logger.detail("Next: put GITHUB_TOKEN in .env, then run `ossfix doctor`.");
   logger.detail("Preview a fix with: ossfix discover && ossfix fix <owner/repo#number>");
   return { configPath, envPath, gitignoreUpdated, created };
 }

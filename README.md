@@ -1,27 +1,27 @@
 # ossfix
 
-An autonomous open-source maintenance bot. It finds issues that are realistic to fix, clones the repository, asks an LLM for a minimal patch, verifies the change with the project's own tests, and opens a pull request when you explicitly ask it to.
+An autonomous open-source maintenance bot that runs on scripts alone. It finds open issues that match a fixed set of deterministic recipes, clones the repository, applies a reproducible edit, verifies the change with the project's own tests, and opens a pull request when you explicitly ask it to. No model, no API keys beyond GitHub.
 
 > **Use this responsibly.** Automated PRs spend maintainers' time. ossfix is conservative by design — it gates on issue quality, requires verification before publishing, opens draft PRs by default, and never pushes unless you pass `--push`. Read a PR before submitting it.
 
 ## What it does
 
-- **Discovery** — searches GitHub for open, unassigned bugs with `good first issue` / `help wanted` labels in active, popular repositories, then ranks them with an explainable score.
-- **Fix pipeline** — fetches the issue and discussion, clones the repository, plans the change, reads the relevant files, generates a structured patch, applies it with strict guards, runs the repository's tests, and repairs failures for a bounded number of attempts.
-- **Deterministic recipes** — common lookup-style requests (dependency/version bumps, SPDX headers, formatter autofix) are handled without an LLM call, using reproducible edits with the same guards as model patches. `--no-recipes` forces the model path.
+- **Discovery** — searches GitHub for open, unassigned issues with `good first issue` / `help wanted` labels in active, popular repositories, then ranks them with an explainable score.
+- **Deterministic fixes** — an issue is fixed only when its text matches one of four recipes (dependency bump, version bump, SPDX headers, linter autofix). Every change is a plain, reviewable edit produced by the same code path every time.
 - **Manual issues** — fix any issue by reference: `ossfix fix owner/repo#123`.
 - **Publishing** — forks the repository when needed, pushes a dedicated branch, and opens a draft PR with a factual description and a verification section. `--push` is required. PRs can be labelled by diff size and by the paths they change.
 - **Issue claims** — optionally post a visible "I'm working on this" comment (and assign the issue), then release it automatically if no PR lands.
-- **Beyond fixes** — triage issues and suggest replies, review existing PRs, batch several issues, release stale claims, and inspect local statistics.
-- **Audit trail** — every attempt is recorded under `.ossfix/runs/<id>/` with prompts, plans, patches, diffs, test logs and the PR decision.
+- **Beyond fixes** — triage issues with rule-based signals, review existing PRs with a fixed checklist, batch several issues, release stale claims, and inspect local statistics.
+- **Audit trail** — every attempt is recorded under `.ossfix/runs/<id>/` with the issue snapshot, recipe plan, diff, test logs and the PR decision.
 
 ## Requirements
 
 - Node.js **>= 20.10** (tested on Node 26)
 - `git`
 - A GitHub token (classic `repo` scope, or a fine-grained token with read access to public repositories, issues, contents, and pull requests)
-- An LLM API key, or a local model served through an OpenAI-compatible endpoint such as Ollama
-- Optional: `ripgrep` (faster code search), Docker (sandboxed tests), GitHub CLI (`gh` can provide a token and create forks)
+- Optional: `ripgrep` (faster searches), Docker (sandboxed tests), GitHub CLI (`gh` can provide a token and create forks)
+
+There is no LLM configuration and no provider key to set.
 
 ## Install
 
@@ -50,9 +50,8 @@ ossfix init
 
 # 2. Add credentials to .env
 #    GITHUB_TOKEN=...
-#    OPENAI_API_KEY=...        (or ANTHROPIC_API_KEY / OPENROUTER_API_KEY)
 
-# 3. Verify the environment, credentials and model connection
+# 3. Verify the environment and credentials
 ossfix doctor
 
 # 4. Look for suitable issues
@@ -65,16 +64,16 @@ ossfix fix owner/repo#123
 ossfix fix owner/repo#123 --push
 ```
 
-A dry run still clones the repository, calls the LLM, runs the tests, and commits locally. It stops before pushing and removes the workspace unless `--keep-workspace` is passed.
+A dry run still clones the repository, applies the recipe, runs the tests, and commits locally. It stops before pushing and removes the workspace unless `--keep-workspace` is passed. If no recipe matches the issue, nothing is changed or committed.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
 | `ossfix init` | Create `ossfix.config.yaml`, `.env.example` and a `.ossfix/` ignore entry. |
-| `ossfix doctor` | Check Node, git, ripgrep, Docker, config, GitHub auth/rate limits and the LLM. |
+| `ossfix doctor` | Check Node, git, ripgrep, Docker, config, GitHub auth and rate limits. |
 | `ossfix discover` | Find and rank candidate issues. |
-| `ossfix fix <issue>` | Fix one issue. Dry run unless `--push`. |
+| `ossfix fix <issue>` | Fix one issue with a recipe. Dry run unless `--push`. |
 | `ossfix batch [issues...]` | Fix several issues; discovers candidates when none are given. |
 | `ossfix triage <issues...>` | Classify issues, propose labels and an optional comment. |
 | `ossfix review <pr>` | Review an existing PR, optionally posting the review. |
@@ -102,17 +101,16 @@ ossfix fix owner/repo#123 --push --no-draft
 ossfix fix owner/repo#123 --force         # override soft gates (not closed/archived issues)
 ossfix fix owner/repo#123 --allow-unverified --push   # publish even if tests failed
 ossfix fix owner/repo#123 --skip-tests --keep-workspace
-ossfix fix owner/repo#123 --test-command "npm run test:unit" --max-attempts 4
+ossfix fix owner/repo#123 --test-command "npm run test:unit"
 ossfix fix owner/repo#123 --claim --claim-hours 12          # claim before working
 ossfix fix owner/repo#123 --push --label-size --label-track  # label the PR
-ossfix fix owner/repo#123 --no-recipes                       # always use the model
 ```
 
 #### Deterministic recipes
 
-Before calling the model, ossfix tries a small set of free, deterministic fixers for issues
-that describe an exact lookup-style change. A recipe only runs when the issue text matches
-its pattern and the edit can be verified in the workspace:
+ossfix is a recipe runner. It reads the issue title and body, then tries the recipes in a fixed
+order. A recipe only runs when the issue text matches its pattern and the exact edit can be
+located in the workspace; otherwise the run stops with `skipped` and no branch is created.
 
 | Recipe | Handles | Example |
 | --- | --- | --- |
@@ -121,18 +119,17 @@ its pattern and the edit can be verified in the workspace:
 | `license-header` | adding SPDX headers to source files that lack one | "add SPDX license headers" |
 | `lint-autofix` | running the repository's own formatter/linter fix script | "fix the lint/formatting errors" |
 
-Recipes never call the network or the LLM, respect `fix.denyPaths` and `recipes.maxFiles`,
-and have their changes verified and diff-checked like any model patch. A recipe is capped
-at the smaller of `recipes.maxFiles` and `fix.maxFilesChanged`, so it cannot produce a PR
-that the diff guard would reject. `dependency-bump`
-reads the root manifest plus every `Cargo.toml`, `go.mod`, `pyproject.toml` and requirements
-file in the repository map, so workspace monorepos work. `license-header` resolves the
-identifier from `recipes.license`, then the header the issue quotes, then headers the
-repository already uses, then package metadata or the `LICENSE` file — and when the issue
-names the files to change, only those are touched while the ones it says to leave alone are
-skipped. Configuration files (`*.yml`, `*.toml`, `*.json`, …) are only touched when the issue
-names them. Configure recipes with `recipes.enabled`, `recipes.only` / `recipes.skip` and
-`recipes.license`, or disable them for a single run with `--no-recipes`.
+Recipes never call the network, respect `fix.denyPaths` and `recipes.maxFiles`, and have their
+changes verified and diff-checked like any other change. A recipe is capped at the smaller of
+`recipes.maxFiles` and `fix.maxFilesChanged`, so it cannot produce a PR that the diff guard
+would reject. `dependency-bump` reads the root manifest plus every `Cargo.toml`, `go.mod`,
+`pyproject.toml` and requirements file in the repository map, so workspace monorepos work.
+`license-header` resolves the identifier from `recipes.license`, then the header the issue
+quotes, then headers the repository already uses, then package metadata or the `LICENSE` file —
+and when the issue names the files to change, only those are touched while the ones it says to
+leave alone are skipped. Configuration files (`*.yml`, `*.toml`, `*.json`, …) are only touched
+when the issue names them. Configure recipes with `recipes.enabled`, `recipes.only` /
+`recipes.skip` and `recipes.license`.
 
 #### Issue claims
 
@@ -158,16 +155,20 @@ ossfix batch --query 'label:"good first issue" language:typescript' --count 5
 ossfix batch owner/repo#1 owner/repo#2 --push
 ```
 
-The batch stops when `limits.maxPrsPerRun` or the daily PR budget is reached. A failure on one issue does not abort the rest. It accepts the same `--claim`, `--label-size`, `--label-track` and `--no-recipes` flags as `fix`.
+The batch stops when `limits.maxPrsPerRun` or the daily PR budget is reached. A failure on one
+issue does not abort the rest. It accepts the same `--claim`, `--label-size` and `--label-track`
+flags as `fix`.
 
 ### triage
 
 ```bash
-ossfix triage owner/repo#123 --deep
+ossfix triage owner/repo#123
 ossfix triage owner/repo#123 --comment --apply-labels
 ```
 
-`--deep` clones the repository for code-aware context. `--comment` and `--apply-labels` write to GitHub; without them triage is read-only.
+Triage reads the issue text and labels, reports a category, difficulty, missing information
+and candidate labels, and explains every signal it used. `--comment` and `--apply-labels`
+write to GitHub; without them triage is read-only.
 
 ### review
 
@@ -176,7 +177,9 @@ ossfix review owner/repo#456
 ossfix review owner/repo#456 --post
 ```
 
-Reviews the diff, reports findings by severity, and can post the summary as a PR comment.
+Reviews the diff with a fixed checklist (secrets, conflict markers, focused/skipped tests,
+debug output, TODOs, linked issue, description, size, test coverage), reports findings by
+severity, and can post the summary as a PR comment.
 
 ### stats
 
@@ -193,37 +196,30 @@ issue + discussion
       │
       ├─ optional claim comment ──► released if no PR lands
       │
-      ├─ shallow clone ──► repository map + test detection + commit style
+      ├─ shallow clone ──► repository index + test detection + commit style
       │
-      ├─ deterministic recipes (free) ──► skip the model on an exact match
+      ├─ recipe search ──► no match ──► stop (skipped, claim released)
       │
-      ├─ ripgrep context ──► planner (feasibility, root cause, files to read)
+      ├─ apply the recipe's exact edits inside the workspace
       │
-      ├─ file bundle ──► patch (exact find/replace edits or new files)
+      ├─ guard rails: deny paths, secret scan, file and diff caps
       │
-      ├─ guard rails: deny paths, secrets, conflicts, size caps
+      ├─ verification (install deps + run tests, host or Docker)
       │
-      ├─ verification (install + test, host or Docker)
-      │     └─ on failure: repair → re-verify (bounded attempts)
-      │
-      ├─ diff sanity + secret scan
+      ├─ diff sanity
       │
       └─ commit ──► dry run stop ──or──► fork → push → draft PR
 ```
 
-The planner can decline work (`needs-info`, `out-of-scope`, `already-fixed`, `not-a-bug`). Declining is cheap and expected; a low-confidence fix is skipped unless you pass `--force`.
+If verification fails, the run stops as `failed`; there is no repair loop because there is no
+generated code to repair. Fix the recipe or the environment and run again (repeats on the same
+issue need `--force` after the attempt limit).
 
 ## Configuration
 
 `ossfix init` writes a fully commented `ossfix.config.yaml` that mirrors the built-in defaults. The most important sections:
 
 ```yaml
-llm:
-  provider: openai          # openai | anthropic | openrouter | ollama | custom
-  # model: gpt-4.1
-  maxContextChars: 140000
-  maxTokensPerRun: 600000
-
 discovery:
   languages: [typescript, javascript, python]
   labels: ["good first issue", "help wanted"]
@@ -231,7 +227,6 @@ discovery:
   pushedWithinDays: 90
 
 fix:
-  maxAttempts: 3
   maxFilesChanged: 8
   maxDiffLines: 600
   skipAssigned: true
@@ -268,22 +263,14 @@ limits:
 
 Credentials are read from the environment (`.env` is loaded automatically, without overwriting existing variables):
 
-| Provider | Key variable | Default model |
-| --- | --- | --- |
-| `openai` | `OPENAI_API_KEY` | `gpt-4.1` |
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` |
-| `openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-sonnet-4.5` |
-| `ollama` | none | `qwen2.5-coder:14b` |
-| `custom` | `LLM_API_KEY` | must be set |
-
-`GITHUB_TOKEN` is the default token variable; `GH_TOKEN` and `gh auth token` are also accepted. Environment overrides such as `OSSFIX_LLM_MODEL`, `OSSFIX_LLM_PROVIDER`, `OSSFIX_LOG_LEVEL` and `OSSFIX_CONFIG` exist for automation.
+`GITHUB_TOKEN` is the default token variable; `GH_TOKEN` and `gh auth token` are also accepted. Environment overrides such as `OSSFIX_LOG_LEVEL`, `OSSFIX_WORKSPACE_ROOT` and `OSSFIX_CONFIG` exist for automation.
 
 ### GitHub token permissions
 
 For a fine-grained token:
 
 - **Public repositories:** read access (metadata and contents)
-- **Issues:** read (and write only if you use `triage --comment` / `--apply-labels`)
+- **Issues:** read (and write only if you use `triage --comment` / `--apply-labels` or `--claim`)
 - **Pull requests:** read and write
 - **Contents:** read and write (to push branches to your fork)
 
@@ -294,14 +281,14 @@ Classic tokens need the `repo` scope. A token without push access can still run 
 - **Publishing is opt-in.** `fix` and `batch` never push without `--push`.
 - **Verification before publishing.** If tests fail or no test command is detected, publishing is refused unless `--allow-unverified` or `test.allowUnverifiedPublish` is set.
 - **Draft PRs by default.** One issue, one branch, one PR. Rates are capped per run and per day, and open-PR count is checked.
-- **No test tampering.** Prompts forbid deleting, skipping or weakening tests. The repair loop fixes implementation failures instead.
-- **Path guards.** `.git/**`, `.ossfix/**`, CI workflows, actions, lockfiles, secrets, keys and `node_modules` are denied by default. Explicit `allowPaths` can override configured denies but never `.git` or `.ossfix`.
-- **Secret scanning.** Anything that looks like a token, private key or assigned credential in the patch blocks publication.
-- **Patch validation.** Edits must match exactly once (or opt into `replaceAll`), must stay inside the repository, cannot touch binaries or symlinks, and cannot contain conflict markers. Limits apply to files, new files, file size and diff length.
-- **Sanitised environment.** Repository code runs without GitHub/LLM credentials in its environment. Docker sandboxing is available for untrusted test suites.
+- **No generated code.** Every change comes from a fixed recipe that reads exact values from the issue and the repository. There is nothing to hallucinate and no prompt to inject.
+- **Path guards.** `.git/**`, `.ossfix/**`, CI workflows, actions, lockfiles, secrets, keys and `node_modules` are denied by default; recipes skip denied paths.
+- **Secret scanning.** Anything that looks like a token, private key or assigned credential in the diff blocks publication.
+- **Exact edits.** A recipe refuses to guess: when the expected value is not found exactly once, it stops instead of editing something close.
+- **Sanitised environment.** Repository code runs without GitHub credentials in its environment. Docker sandboxing is available for untrusted test suites.
 - **No security exploitation.** Issues labelled `security` are blocked by default; ossfix will not develop public exploit code.
 - **Claims are bounded.** A claim is never left hanging: a failed or dry run releases it, and `ossfix prune --apply` cleans up expired claims that were interrupted.
-- **Audit trail.** Prompts, plans, patches, diffs and logs are saved per attempt. Old runs are pruned to the newest 50.
+- **Audit trail.** The issue snapshot, recipe plan, diff and logs are saved per attempt. Old runs are pruned to the newest 50.
 
 ## Repository layout
 
@@ -309,7 +296,7 @@ Classic tokens need the `repo` scope. A token without push access can still run 
 .ossfix/
   state.json            # attempts, PRs, daily usage
   last-discovery.json
-  runs/<id>/            # meta.json, prompts, plan, patch, diff, test logs
+  runs/<id>/            # meta.json, recipe plan, issue snapshot, diff, test logs
   workspaces/<id>/      # temporary clones (removed unless kept)
 ```
 
@@ -319,20 +306,17 @@ The project is TypeScript ESM. Source modules:
 src/
   cli.ts, index.ts, runtime.ts, config.ts, logger.ts
   github/               # REST client, issue context, gates, claims, PR labels
-  llm/                  # provider clients, schemas, prompts
   discovery/            # search, filtering and ranking
   recipes/              # deterministic, model-free fixers
-  workspace/            # git, repo map, search, patch engine, tests
+  workspace/            # git, repo index, test detection and runner
   tasks/                # fix, batch, discover, triage, review, doctor, init, stats, prune
   state/                # atomic state store and run recorder
-  util/                 # shell, fs, json, text, secrets, errors
+  util/                 # shell, fs, text, secrets, errors
 ```
 
 ## Troubleshooting
 
-- **`Missing LLM credential`** — export the provider key or put it in `.env`; run `ossfix doctor`.
-- **`429 ... no credits remaining`** — the key is valid but the account has no balance. Add credits, switch `llm.provider`, or point `OSSFIX_LLM_MODEL` at a free OpenRouter model such as `nvidia/nemotron-3-ultra-550b-a55b:free`. Free models are rate-limited and weaker at exact patches.
-- **`Model returned an empty response`** — reasoning models can spend the whole token budget on hidden reasoning. Raise `llm.maxTokens` or choose a non-reasoning model.
+- **`no deterministic recipe matched this issue`** — the issue needs a change no recipe can make. That is expected: ossfix does not improvise. Pick an issue from the recipe classes or hang a maintainer-written fix on `ossfix review`.
 - **`No GitHub token found`** — set `GITHUB_TOKEN`; `gh auth login` also works when `gh` is installed.
 - **Rate limits** — ossfix waits out short windows and stops rather than burning the quota. `doctor` shows remaining requests. Reduce discovery queries or run later.
 - **No test command detected** — set `test.command` in the config. Publishing stays blocked unless you explicitly allow unverified changes.
@@ -348,15 +332,16 @@ npm test
 npm run build
 ```
 
-Tests cover the patch engine and guards, secret redaction/scanning, JSON repair, config loading, test detection, issue scoring, state locking, and the GitHub/LLM clients against stubbed HTTP servers. Real API calls require credentials and are not part of the test suite.
+Tests cover the recipe engine and its guards, secret redaction/scanning, config loading, test detection, issue scoring, triage and review rules, state locking, and the GitHub client against stubbed HTTP servers. Real API calls require credentials and are not part of the test suite.
 
 ## Limitations
 
-- LLM patches are not guaranteed to be correct. The verification loop reduces risk but cannot prove semantic correctness.
+- **Recipes only.** ossfix fixes the four change classes above. It will not debug an arbitrary failure or design a feature; unmatched issues are skipped by design.
+- **No semantic proof.** A passing test suite reduces risk but cannot prove the change is complete.
 - Some test suites need databases, browsers or network access. Use Docker or set a narrower `test.command`.
 - Discovery covers label-based, public issues only; it does not scan every open issue.
 - The bot cannot negotiate scope with maintainers. If an issue is ambiguous, let triage report `needs-info` instead of forcing a fix.
-- Do not point it at repositories whose contribution guidelines prohibit automated or LLM-assisted contributions.
+- Do not point it at repositories whose contribution guidelines prohibit automated contributions.
 
 ## License
 
