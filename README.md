@@ -77,7 +77,7 @@ A dry run still clones the repository, applies the recipe, runs the tests, and c
 | `ossfix batch [issues...]` | Fix several issues; discovers candidates when none are given. |
 | `ossfix triage <issues...>` | Classify issues, propose labels and an optional comment. |
 | `ossfix review <pr>` | Review an existing PR, optionally posting the review. |
-| `ossfix prune [--apply]` | Report or release expired claims that never produced a PR. |
+| `ossfix prune [--apply] [--repo <repo>]` | Report or release expired claims that never produced a PR. |
 | `ossfix stats` | Show recorded attempts, PRs and recent runs. |
 
 Global options: `--config <path>`, `--cwd <dir>`, `--verbose`, `--json`, `--no-color`.
@@ -141,6 +141,31 @@ claim. Run `ossfix prune` to see outstanding claims and `ossfix prune --apply` t
 expired ones that never produced a PR. If GitHub rejects the release note, the claim is kept
 so a later `prune --apply` can retry instead of abandoning a public comment. Claims are off
 by default because unsolicited "working on it" comments can be disruptive.
+
+#### Reconciling claims from GitHub
+
+Local state lives on one machine, so an interrupted run or a second checkout can leave an
+assignment behind that `prune` never sees. `--repo` reconciles against GitHub itself:
+
+```bash
+# Report every open issue assigned to you, and whether a PR is linked
+ossfix prune --repo owner/name
+
+# Release the expired ones
+ossfix prune --repo owner/name --apply
+```
+
+The scan lists open issues assigned to the authenticated account, reads the issue timeline for the
+assignment date, and looks for a linked pull request. An issue older than the claim window
+(`--hours`, defaulting to `claim.hours`) with no linked PR is released: the assignment is removed
+and a release note is posted.
+
+Three guards keep this safe. Only issues that carry an ossfix claim comment from your account are
+released, so an assignment a maintainer made by hand is reported but never taken away. Links are
+read from the issue timeline's cross-references, not from a `#123` text match, so an unrelated pull
+request that merely mentions the number cannot keep a claim alive. And a failed release leaves the
+assignment in place and reports the error instead of dropping the record.
+
 
 #### PR labels
 
@@ -342,6 +367,28 @@ Tests cover the recipe engine and its guards, secret redaction/scanning, config 
 - Discovery covers label-based, public issues only; it does not scan every open issue.
 - The bot cannot negotiate scope with maintainers. If an issue is ambiguous, let triage report `needs-info` instead of forcing a fix.
 - Do not point it at repositories whose contribution guidelines prohibit automated contributions.
+
+## Maintaining this repository
+
+CI runs `npm run typecheck`, `npm test` and `npm run build` on Node 20 and 22, on Linux and
+Windows. `ci-gate` is the only required status check, so a new job can be added without touching
+branch protection. A red gate means the pull request is not reviewed until it is fixed.
+
+The rules a change to the bot must keep:
+
+1. A recipe edits only the exact value it matched. Ambiguous input stops the run.
+2. Nothing is published without `--push` and passing tests, unless `--allow-unverified` says so.
+3. No model calls and no new network calls in the fix path.
+4. Deny paths, file caps, diff caps and the secret scan apply to every new code path.
+5. The GitHub token never reaches repository code, a child process environment or a run artifact.
+6. A new runtime dependency needs a short record in [`docs/decisions/`](docs/decisions/), stating
+   what it replaces and what it costs.
+
+Design decisions live in `docs/decisions/` as short records: problem, options, decision, cost.
+Start with [0001: run on deterministic recipes only](docs/decisions/0001-deterministic-recipes-only.md),
+which explains why the model path was removed.
+
+Report security issues through [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## License
 

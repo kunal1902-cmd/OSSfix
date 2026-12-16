@@ -1,0 +1,9 @@
+# Default owner for everything in the repo.
+* @kunal1902-cmd
+
+# The guardrails are the product: changes here need the maintainer.
+/src/recipes/       @kunal1902-cmd
+/src/github/        @kunal1902-cmd
+/src/workspace/     @kunal1902-cmd
+/src/tasks/fixIssue.ts @kunal1902-cmd
+/.github/           @kunal1902-cmd

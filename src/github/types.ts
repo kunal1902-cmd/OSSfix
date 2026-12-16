@@ -86,6 +86,8 @@ export interface GithubTimelineEvent {
   event: string;
   created_at?: string;
   actor?: GithubUser | null;
+  /** Set on `assigned` / `unassigned` events. */
+  assignee?: GithubUser | null;
   source?: {
     type: string;
     issue?: GithubIssue;

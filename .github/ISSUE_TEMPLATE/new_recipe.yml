@@ -1,0 +1,64 @@
+name: New recipe
+description: Propose a deterministic change class ossfix can apply without guessing
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ossfix only ships changes it can reproduce exactly. Before proposing a recipe, check it can pass
+        every point in the checklist at the bottom of this form.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What change class is missing
+      description: The kind of issue that shows up often and that no current recipe handles.
+      placeholder: |
+        Many repos ask contributors to add a `Co-authored-by` trailer or to update a pinned
+        GitHub Action version. Today those issues are skipped.
+    validations:
+      required: true
+
+  - type: textarea
+    id: inputs
+    attributes:
+      label: What the issue text provides
+      description: Which values can be read from the issue reliably (package name, old and new version, file list, identifier)?
+      placeholder: |
+        "bump actions/checkout from 4 to 5"
+        -> package: actions/checkout, from: 4, to: 5
+    validations:
+      required: true
+
+  - type: textarea
+    id: edits
+    attributes:
+      label: What the edit looks like
+      description: The exact files and lines the recipe would touch, with a before/after example.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: refusal
+    attributes:
+      label: When must the recipe refuse?
+      description: Describe the cases where the values are ambiguous or absent and the run should stop as `skipped`.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: gates
+    attributes:
+      label: Recipe gates
+      options:
+        - label: The edit is deterministic — the same input always produces the same diff
+          required: true
+        - label: Every value comes from the issue or the repository; nothing is guessed
+          required: true
+        - label: The recipe never calls the network
+          required: true
+        - label: Denied paths, file caps and the diff guard still apply
+          required: true
+        - label: It can be verified by the repository's own tests, or it is a docs-only change
+          required: true

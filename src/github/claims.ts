@@ -1,7 +1,9 @@
 import type { GithubClient } from "../github/client.js";
 import { describeGithubError } from "../github/client.js";
+import { linkedPullRequestsFromTimeline } from "../github/issues.js";
+import type { GithubTimelineEvent } from "../github/types.js";
 import { logger as defaultLogger, type Logger } from "../logger.js";
-import { errorMessage } from "../util/errors.js";
+import { UserError, errorMessage } from "../util/errors.js";
 import {
   deleteClaim,
   getClaim,
@@ -228,4 +230,296 @@ export async function pruneClaims(options: {
   }
 
   return { entries, released, kept, fulfilled };
+}
+
+/**
+ * A claim found on GitHub rather than in the local state file. Local state is
+ * per-machine, so an interrupted run or a second checkout can leave a claim
+ * behind that `prune` would never see.
+ */
+export interface AssignedClaimEntry {
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  /** When the authenticated account was assigned, from the issue timeline. */
+  assignedAt: string;
+  ageHours: number;
+  expired: boolean;
+  linkedPullRequests: number[];
+  action: "released" | "kept" | "fulfilled" | "skipped";
+  /** Why the entry was skipped or left alone. */
+  note?: string;
+  /** Set when releasing failed and the assignment was left in place. */
+  error?: string;
+}
+
+export interface AssignedClaimScan {
+  repo: string;
+  hours: number;
+  entries: AssignedClaimEntry[];
+  released: number;
+  kept: number;
+  fulfilled: number;
+}
+
+interface AssignmentState {
+  at: string;
+  released: boolean;
+}
+
+const HOUR_MS = 3_600_000;
+
+/** Latest assign/unassign event for one account. */
+function lastAssignment(events: GithubTimelineEvent[], login: string): AssignmentState | null {
+  let at: string | null = null;
+  let released = false;
+  for (const event of events) {
+    if (event.event !== "assigned" && event.event !== "unassigned") continue;
+    if (!event.created_at) continue;
+    if (event.assignee?.login?.toLowerCase() !== login.toLowerCase()) continue;
+    if (event.event === "assigned") {
+      at = event.created_at;
+      released = false;
+    } else {
+      at ??= event.created_at;
+      released = true;
+    }
+  }
+  return at === null ? null : { at, released };
+}
+
+/** True when this account posted an ossfix claim comment on the issue. */
+async function hasClaimMarker(input: {
+  client: GithubClient;
+  owner: string;
+  repo: string;
+  number: number;
+  login: string;
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  const comments = await input.client.listIssueComments(input.owner, input.repo, input.number, {
+    maxPages: 2,
+    perPage: 100,
+    signal: input.signal,
+  });
+  return comments.some(
+    (comment) =>
+      comment.user?.login?.toLowerCase() === input.login.toLowerCase() &&
+      Boolean(comment.body?.includes(CLAIM_MARKER)),
+  );
+}
+
+/**
+ * Reconcile claims from GitHub itself: list the open issues assigned to the
+ * authenticated account, then release the ones older than `hours` that still
+ * have no linked pull request.
+ *
+ * Only issues carrying an ossfix claim marker are released, so an assignment a
+ * maintainer made by hand is reported but never taken away. Links are read from
+ * the issue timeline (cross-references), not from free-text `#123` matches, so
+ * an unrelated PR that merely mentions the number cannot keep a claim alive.
+ */
+export async function scanAssignedClaims(options: {
+  client: GithubClient;
+  repo: string;
+  login: string;
+  hours: number;
+  apply: boolean;
+  /** Clear the matching local claim when an entry is fulfilled or released. */
+  stateDir?: string;
+  now?: Date;
+  maxIssues?: number;
+  signal?: AbortSignal;
+  logger?: Logger;
+}): Promise<AssignedClaimScan> {
+  const logger = options.logger ?? defaultLogger;
+  const now = options.now ?? new Date();
+  const [owner, repoName] = options.repo.split("/");
+  if (!owner || !repoName) throw new Error(`invalid repository name: ${options.repo}`);
+
+  const limit = Math.min(100, Math.max(1, options.maxIssues ?? 50));
+  const repo = await options.client.getRepositoryIfExists(owner, repoName, options.signal);
+  if (!repo) {
+    throw new UserError(`${options.repo} was not found, or the token cannot see it.`, {
+      hint: "Check the owner/name and the token's repository access.",
+    });
+  }
+  const search = await options.client.searchIssues(
+    {
+      q: `repo:${options.repo} is:issue is:open assignee:${options.login}`,
+      sort: "updated",
+      order: "asc",
+      per_page: limit,
+    },
+    options.signal,
+  );
+
+  const entries: AssignedClaimEntry[] = [];
+  let released = 0;
+  let kept = 0;
+  let fulfilled = 0;
+
+  for (const issue of search.items.slice(0, limit)) {
+    if (issue.pull_request) continue;
+    const base = {
+      repo: options.repo,
+      number: issue.number,
+      title: issue.title,
+      url: issue.html_url,
+      linkedPullRequests: [] as number[],
+    };
+
+    let timeline: GithubTimelineEvent[];
+    try {
+      timeline = await options.client.listIssueTimeline(owner, repoName, issue.number, {
+        maxPages: 2,
+        signal: options.signal,
+      });
+    } catch (error) {
+      entries.push({
+        ...base,
+        assignedAt: "",
+        ageHours: 0,
+        expired: false,
+        action: "skipped",
+        note: `timeline unavailable: ${describeGithubError(error)}`,
+      });
+      continue;
+    }
+
+    const assignment = lastAssignment(timeline, options.login);
+    if (!assignment) {
+      entries.push({
+        ...base,
+        assignedAt: "",
+        ageHours: 0,
+        expired: false,
+        action: "skipped",
+        note: "no assignment event for this account in the timeline",
+      });
+      continue;
+    }
+
+    const linked = linkedPullRequestsFromTimeline(timeline).map((pr) => pr.number);
+    const ageHours = Math.max(0, (now.getTime() - new Date(assignment.at).getTime()) / HOUR_MS);
+
+    if (assignment.released) {
+      entries.push({
+        ...base,
+        linkedPullRequests: linked,
+        assignedAt: assignment.at,
+        ageHours,
+        expired: false,
+        action: "skipped",
+        note: "already unassigned",
+      });
+      continue;
+    }
+
+    if (linked.length > 0) {
+      if (options.stateDir) await deleteClaim(options.stateDir, options.repo, issue.number);
+      entries.push({
+        ...base,
+        linkedPullRequests: linked,
+        assignedAt: assignment.at,
+        ageHours,
+        expired: false,
+        action: "fulfilled",
+      });
+      fulfilled++;
+      continue;
+    }
+
+    const expired = ageHours >= options.hours;
+    if (!expired) {
+      entries.push({
+        ...base,
+        assignedAt: assignment.at,
+        ageHours,
+        expired: false,
+        action: "kept",
+      });
+      kept++;
+      continue;
+    }
+
+    // Expired: only touch issues the bot itself claimed.
+    let marker = false;
+    try {
+      marker = await hasClaimMarker({
+        client: options.client,
+        owner,
+        repo: repoName,
+        number: issue.number,
+        login: options.login,
+        signal: options.signal,
+      });
+    } catch (error) {
+      logger.debug(`could not read comments on ${options.repo}#${issue.number}: ${describeGithubError(error)}`);
+    }
+    if (!marker) {
+      entries.push({
+        ...base,
+        assignedAt: assignment.at,
+        ageHours,
+        expired: true,
+        action: "kept",
+        note: "no ossfix claim comment from this account; assignment left alone",
+      });
+      kept++;
+      continue;
+    }
+
+    if (!options.apply) {
+      entries.push({
+        ...base,
+        assignedAt: assignment.at,
+        ageHours,
+        expired: true,
+        action: "kept",
+        note: "expired; pass --apply to release",
+      });
+      kept++;
+      continue;
+    }
+
+    try {
+      await options.client.removeAssignees(owner, repoName, issue.number, [options.login], options.signal);
+      await options.client.createIssueComment(
+        owner,
+        repoName,
+        issue.number,
+        [
+          RELEASE_MARKER,
+          `Releasing this claim: it was assigned for ${Math.round(ageHours)}h without a linked pull request.`,
+          "Nothing was pushed. Anyone is welcome to pick this up.",
+        ].join("\n"),
+        options.signal,
+      );
+    } catch (error) {
+      entries.push({
+        ...base,
+        assignedAt: assignment.at,
+        ageHours,
+        expired: true,
+        action: "kept",
+        error: describeGithubError(error),
+      });
+      kept++;
+      continue;
+    }
+
+    if (options.stateDir) await deleteClaim(options.stateDir, options.repo, issue.number);
+    entries.push({
+      ...base,
+      assignedAt: assignment.at,
+      ageHours,
+      expired: true,
+      action: "released",
+    });
+    released++;
+  }
+
+  return { repo: options.repo, hours: options.hours, entries, released, kept, fulfilled };
 }

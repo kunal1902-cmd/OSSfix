@@ -2,7 +2,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { claimIssue, pruneClaims, releaseClaim, CLAIM_MARKER, RELEASE_MARKER } from "../../src/github/claims.js";
+import {
+  claimIssue,
+  pruneClaims,
+  releaseClaim,
+  scanAssignedClaims,
+  CLAIM_MARKER,
+  RELEASE_MARKER,
+} from "../../src/github/claims.js";
 import type { GithubClient } from "../../src/github/client.js";
 import { listClaims, recordPullRequest, setClaim } from "../../src/state/store.js";
 
@@ -197,5 +204,162 @@ describe("pruneClaims", () => {
     expect(report.entries[0]?.action).toBe("kept");
     expect(report.entries[0]?.error).toMatch(/release note/);
     expect(await listClaims(dir)).toHaveLength(1);
+  });
+});
+
+interface ScanFixture {
+  number: number;
+  assignedAt: Date;
+  /** False models an assignment a maintainer made by hand. */
+  claimMarker?: boolean;
+  linkedPr?: number;
+  alreadyUnassigned?: boolean;
+}
+
+function scanClient(fixtures: ScanFixture[]): { client: GithubClient; unassigned: number[]; comments: string[] } {
+  const unassigned: number[] = [];
+  const comments: string[] = [];
+  const find = (number: number) => fixtures.find((fixture) => fixture.number === number)!;
+
+  const client = {
+    getRepositoryIfExists: async () => ({ name: "app", full_name: "acme/app", default_branch: "main" }),
+    searchIssues: async () => ({
+      total_count: fixtures.length,
+      incomplete_results: false,
+      items: fixtures.map((fixture) => ({
+        number: fixture.number,
+        title: `issue ${fixture.number}`,
+        html_url: `https://github.com/acme/app/issues/${fixture.number}`,
+        state: "open",
+      })),
+    }),
+    listIssueTimeline: async (_owner: string, _repo: string, number: number) => {
+      const fixture = find(number);
+      const events: Array<Record<string, unknown>> = [
+        { event: "assigned", created_at: fixture.assignedAt.toISOString(), assignee: { login: "bot" } },
+      ];
+      if (fixture.alreadyUnassigned) {
+        events.push({ event: "unassigned", created_at: new Date().toISOString(), assignee: { login: "bot" } });
+      }
+      if (fixture.linkedPr) {
+        events.push({
+          event: "cross-referenced",
+          created_at: new Date().toISOString(),
+          source: {
+            type: "issue",
+            issue: { number: fixture.linkedPr, state: "open", pull_request: { url: "u", html_url: "h" } },
+          },
+        });
+      }
+      return events;
+    },
+    listIssueComments: async (_owner: string, _repo: string, number: number) => {
+      const fixture = find(number);
+      if (fixture.claimMarker === false) return [];
+      return [{ id: 1, body: `${CLAIM_MARKER}\npreparing a fix`, user: { login: "bot" }, created_at: "", html_url: "" }];
+    },
+    removeAssignees: async (_owner: string, _repo: string, number: number) => {
+      unassigned.push(number);
+      return {};
+    },
+    createIssueComment: async (_owner: string, _repo: string, _number: number, body: string) => {
+      comments.push(body);
+      return { id: 99, body, user: null, created_at: new Date().toISOString(), html_url: "" };
+    },
+  };
+
+  return { client: client as unknown as GithubClient, unassigned, comments };
+}
+
+describe("scanAssignedClaims", () => {
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000);
+
+  it("releases an expired self-claimed assignment with no linked pull request", async () => {
+    const { client, unassigned, comments } = scanClient([{ number: 21, assignedAt: hoursAgo(40) }]);
+    const scan = await scanAssignedClaims({
+      client,
+      repo: "acme/app",
+      login: "bot",
+      hours: 30,
+      apply: true,
+    });
+    expect(scan.released).toBe(1);
+    expect(unassigned).toEqual([21]);
+    expect(comments[0]).toContain(RELEASE_MARKER);
+    expect(scan.entries[0]?.action).toBe("released");
+  });
+
+  it("reports an expired claim without changing anything on a dry run", async () => {
+    const { client, unassigned, comments } = scanClient([{ number: 22, assignedAt: hoursAgo(40) }]);
+    const scan = await scanAssignedClaims({
+      client,
+      repo: "acme/app",
+      login: "bot",
+      hours: 30,
+      apply: false,
+    });
+    expect(scan.released).toBe(0);
+    expect(scan.kept).toBe(1);
+    expect(unassigned).toEqual([]);
+    expect(comments).toEqual([]);
+    expect(scan.entries[0]?.note).toMatch(/pass --apply/);
+  });
+
+  it("never releases an assignment a maintainer made by hand", async () => {
+    const { client, unassigned } = scanClient([{ number: 23, assignedAt: hoursAgo(90), claimMarker: false }]);
+    const scan = await scanAssignedClaims({
+      client,
+      repo: "acme/app",
+      login: "bot",
+      hours: 30,
+      apply: true,
+    });
+    expect(scan.released).toBe(0);
+    expect(scan.kept).toBe(1);
+    expect(unassigned).toEqual([]);
+    expect(scan.entries[0]?.note).toMatch(/no ossfix claim comment/);
+  });
+
+  it("treats a linked pull request as fulfilled and leaves the claim alone", async () => {
+    const { client, unassigned } = scanClient([{ number: 24, assignedAt: hoursAgo(90), linkedPr: 77 }]);
+    const scan = await scanAssignedClaims({
+      client,
+      repo: "acme/app",
+      login: "bot",
+      hours: 30,
+      apply: true,
+    });
+    expect(scan.fulfilled).toBe(1);
+    expect(scan.released).toBe(0);
+    expect(unassigned).toEqual([]);
+    expect(scan.entries[0]?.linkedPullRequests).toEqual([77]);
+  });
+
+  it("keeps a claim that is still inside the window", async () => {
+    const { client, unassigned } = scanClient([{ number: 25, assignedAt: hoursAgo(2) }]);
+    const scan = await scanAssignedClaims({
+      client,
+      repo: "acme/app",
+      login: "bot",
+      hours: 30,
+      apply: true,
+    });
+    expect(scan.kept).toBe(1);
+    expect(scan.released).toBe(0);
+    expect(unassigned).toEqual([]);
+    expect(scan.entries[0]?.expired).toBe(false);
+  });
+
+  it("skips an issue that was already unassigned", async () => {
+    const { client, unassigned } = scanClient([{ number: 26, assignedAt: hoursAgo(90), alreadyUnassigned: true }]);
+    const scan = await scanAssignedClaims({
+      client,
+      repo: "acme/app",
+      login: "bot",
+      hours: 30,
+      apply: true,
+    });
+    expect(scan.entries[0]?.action).toBe("skipped");
+    expect(unassigned).toEqual([]);
   });
 });

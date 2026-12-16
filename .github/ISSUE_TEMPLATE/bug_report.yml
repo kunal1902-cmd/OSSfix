@@ -1,0 +1,79 @@
+name: Bug report
+description: Something in ossfix did the wrong thing, or stopped for the wrong reason
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security issues here — see [SECURITY.md](../../SECURITY.md).
+        If ossfix opened a bad pull request, include the PR link: that is the most useful bug report you can file.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The command you ran and what ossfix did.
+      placeholder: |
+        ossfix fix owner/repo#123 --push
+        -> claimed the issue, applied dependency-bump, pushed, opened a PR with the wrong package updated
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where in the pipeline it went wrong
+      options:
+        - discovery / issue scoring
+        - preflight gates
+        - clone / workspace setup
+        - recipe match or edit
+        - guard rails (deny paths, secret scan, diff caps)
+        - verification / tests
+        - commit / push / pull request
+        - triage / review / prune
+        - doctor / init / config
+        - not sure
+    validations:
+      required: true
+
+  - type: input
+    id: run-id
+    attributes:
+      label: Run id
+      description: The `.ossfix/runs/<id>/` directory for the failing run, if one exists.
+      placeholder: 20261214-101500-owner-repo-123
+    validations:
+      required: false
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `ossfix doctor`
+      description: Paste it with any tokens removed. Redact anything private.
+      render: shell
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: ossfix version
+      description: Output of `ossfix --version`.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS and Node version
+      placeholder: Windows 11, Node 22.11.0
+    validations:
+      required: true

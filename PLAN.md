@@ -11,7 +11,7 @@ recipes, verifies with tests, and opens PRs. TypeScript/Node, no framework, no m
 - `batch`     discover + fix N issues with budgets and gating
 - `triage`    classify issues, report missing info, optionally comment or label
 - `review`    review an open PR with a fixed checklist and optionally post findings
-- `prune`     release expired issue claims
+- `prune`     release expired issue claims; `--repo` reconciles against GitHub
 - `stats`     local state and run history
 
 ## Pipeline (`fix`)
@@ -30,6 +30,8 @@ recipes, verifies with tests, and opens PRs. TypeScript/Node, no framework, no m
 - Publishing requires passing tests unless `--allow-unverified`.
 - Denied paths: `.git/`, CI workflows, env/credential files, lockfiles, node_modules.
 - Caps: files/diff changed, PRs/day, repo size, issue count.
+- Claims reconcile against GitHub (`prune --repo`), not only local state; only issues with an
+  ossfix claim comment are released.
 - Recipe edits are exact-match; ambiguous values stop the run.
 - No credentials other than GitHub are required or forwarded to test processes.
 - Docker sandbox available for running untrusted repo code.

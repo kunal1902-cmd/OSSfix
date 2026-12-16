@@ -301,10 +301,18 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       .command("prune")
       .description("release expired issue claims that never produced a pull request")
       .option("--apply", "actually release expired claims (default is a report)")
-      .action(async (options: { apply?: boolean }) => {
+      .option("--repo <repo>", "also scan this repository for issues assigned to you")
+      .option("--hours <hours>", "claim window for --repo scans (default: claim.hours)", positiveInt)
+      .action(async (options: { apply?: boolean; repo?: string; hours?: number }) => {
         const runtime = await createRuntime({ cwd: cwd(), configPath: configPath(), logger: logger(), signal: controller.signal });
         applyConfigLogLevel(runtime.config.log.level, globals(), logger());
-        const result = await runPrune({ runtime, apply: options.apply, signal: controller.signal });
+        const result = await runPrune({
+          runtime,
+          apply: options.apply,
+          repo: options.repo,
+          hours: options.hours,
+          signal: controller.signal,
+        });
         if (globals().json) printJson(result);
       });
 
