@@ -4,6 +4,7 @@ import { loadConfig, resolveGithubToken, workspaceRoot, type Config } from "../c
 import { GithubClient } from "../github/client.js";
 import { VERSION } from "../version.js";
 import { logger as defaultLogger, type Logger } from "../logger.js";
+import { dockerDaemonRunning } from "../util/docker.js";
 import { errorMessage } from "../util/errors.js";
 import { ensureDir } from "../util/fs.js";
 import { commandExists, runTool } from "../util/shell.js";
@@ -124,7 +125,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     const dockerReady = config.test.sandbox !== "docker" ? await toolVersion("docker", ["--version"]) : null;
     if (config.test.sandbox === "docker") {
       const docker = await toolVersion("docker", ["--version"]);
-      const daemon = docker ? await dockerDaemon() : false;
+      const daemon = docker ? await dockerDaemonRunning() : false;
       add({
         name: "Docker sandbox",
         status: docker && daemon ? "pass" : "fail",
@@ -132,7 +133,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         hint: docker && daemon ? undefined : "Start Docker Desktop, or set test.sandbox: host in the config.",
       });
     } else if (dockerReady) {
-      add({ name: "Docker", status: "pass", detail: `${dockerReady} (available, not required)` });
+      add({
+        name: "Docker",
+        status: "pass",
+        detail: `${dockerReady} (CLI only; test.sandbox is host, so no daemon is needed)`,
+      });
     }
   }
 
@@ -234,18 +239,6 @@ async function toolVersion(command: string, args: string[]): Promise<string | nu
     return firstLine(result.stdout || result.stderr) || command;
   } catch {
     return null;
-  }
-}
-
-async function dockerDaemon(): Promise<boolean> {
-  try {
-    const result = await runTool("docker", ["info", "--format", "{{.ServerVersion}}"], {
-      timeoutMs: 15_000,
-      maxOutput: 1_000,
-    });
-    return result.code === 0 && result.stdout.trim().length > 0;
-  } catch {
-    return false;
   }
 }
 

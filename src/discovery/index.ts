@@ -57,6 +57,23 @@ export function buildIssueQuery(input: {
 }
 
 /**
+ * A raw `--query` still has to satisfy GitHub's search syntax: the API rejects
+ * any query without `is:issue` or `is:pull-request`, and without `is:open` the
+ * results include closed issues. Add what is missing rather than failing.
+ */
+export function normaliseSearchQuery(raw: string): string {
+  const query = raw.trim();
+  if (!query) return query;
+  const lower = query.toLowerCase();
+  const needIssue = !/\bis:(?:issue|pr|pull-request)\b/.test(lower);
+  const needState = !/\bis:(?:open|closed)\b/.test(lower);
+  const prefix: string[] = [];
+  if (needIssue) prefix.push("is:issue");
+  if (needState) prefix.push("is:open");
+  return prefix.length > 0 ? `${prefix.join(" ")} ${query}` : query;
+}
+
+/**
  * Search across languages and labels, enrich with repository metadata, then
  * score and rank. Search hits are cheap; repository calls are deduplicated.
  */
@@ -73,7 +90,7 @@ export async function discoverIssues(options: DiscoverOptions): Promise<Discover
 
   const queries: string[] = [];
   if (options.searchQuery) {
-    queries.push(options.searchQuery);
+    queries.push(normaliseSearchQuery(options.searchQuery));
   } else {
     const labelOptions: Array<string | undefined> = labels.length > 0 ? labels : [undefined];
     const languageOptions: Array<string | undefined> = languages.length > 0 ? languages : [undefined];
