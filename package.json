@@ -38,7 +38,7 @@
     "@types/node": "^24.0.0",
     "@types/picomatch": "^4.0.3",
     "tsx": "^4.20.0",
-    "typescript": "^5.9.0",
+    "typescript": "^7.0.2",
     "vitest": "^3.2.0"
   }
 }
