@@ -374,6 +374,15 @@ CI runs `npm run typecheck`, `npm test` and `npm run build` on Node 20 and 22, o
 Windows. `ci-gate` is the only required status check, so a new job can be added without touching
 branch protection. A red gate means the pull request is not reviewed until it is fixed.
 
+Dependabot handles dependency updates. Minor and patch bumps are grouped into one pull request per
+dependency type; majors arrive one per pull request, because a major bump is the one that needs a
+human reading the changelog. Nothing merges itself — `ci-gate` plus a review is the gate. Both
+ecosystems wait three days after a release before proposing it, and npm majors wait fourteen.
+
+Dependabot **security** updates are enabled in repository settings, not in `dependabot.yml`
+(Settings → Code security). Security updates deliberately ignore the cooldown and the grouping
+above, so a fix for a vulnerable version is never delayed by this policy.
+
 The rules a change to the bot must keep:
 
 1. A recipe edits only the exact value it matched. Ambiguous input stops the run.
