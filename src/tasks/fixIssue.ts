@@ -424,7 +424,19 @@ export async function fixIssue(deps: FixDependencies, options: FixOptions): Prom
       );
       log.detail(`verification: ${verification.status}`);
       log.detail(`review: ${path.join(runDir, "diff.patch")}`);
+      if (!verificationOk) {
+        const publishable = options.allowUnverified || config.test.allowUnverifiedPublish;
+        log.detail(
+          verification.status === "failed"
+            ? `verification failed (${truncate(verification.reason ?? "see test.log", 120)})`
+            : `verification did not run (${truncate(verification.reason ?? "no test command", 120)})`,
+        );
+        if (!publishable) {
+          log.detail("--push would refuse this change until verification passes");
+        }
+      }
       log.detail("publish with --push (and --no-draft if you do not want a draft PR)");
+      log.detail("the clone is deleted after a dry run; add --keep-workspace to inspect the branch");
       return {
         status: "dry-run",
         runId,
