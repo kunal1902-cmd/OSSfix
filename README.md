@@ -310,7 +310,7 @@ Classic tokens need the `repo` scope. A token without push access can still run 
 - **Path guards.** `.git/**`, `.ossfix/**`, CI workflows, actions, lockfiles, secrets, keys and `node_modules` are denied by default; recipes skip denied paths.
 - **Secret scanning.** Anything that looks like a token, private key or assigned credential in the diff blocks publication.
 - **Exact edits.** A recipe refuses to guess: when the expected value is not found exactly once, it stops instead of editing something close.
-- **Sanitised environment.** Repository code runs without GitHub credentials in its environment. Docker sandboxing is available for untrusted test suites.
+- **Sanitised environment.** Repository code runs without GitHub credentials in its environment. Docker sandboxing is available for untrusted test suites: `test.sandbox: docker` installs dependencies and runs the tests in a language image, which needs the Docker daemon running (not just the CLI). With the default `host` sandbox, a missing local test runner is reported as a failed verification, and publishing is refused.
 - **No security exploitation.** Issues labelled `security` are blocked by default; ossfix will not develop public exploit code.
 - **Claims are bounded.** A claim is never left hanging: a failed or dry run releases it, and `ossfix prune --apply` cleans up expired claims that were interrupted.
 - **Audit trail.** The issue snapshot, recipe plan, diff and logs are saved per attempt. Old runs are pruned to the newest 50.

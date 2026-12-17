@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildIssueQuery, normaliseRepoName, scoreIssue } from "../../src/discovery/index.js";
+import { buildIssueQuery, normaliseRepoName, normaliseSearchQuery, scoreIssue } from "../../src/discovery/index.js";
 import { configSchema } from "../../src/config.js";
 import type { GithubIssue, GithubRepository } from "../../src/github/types.js";
 
@@ -70,6 +70,28 @@ describe("buildIssueQuery", () => {
 
   it("appends extra qualifiers", () => {
     expect(buildIssueQuery({ extra: "comments:>2" })).toContain("comments:>2");
+  });
+});
+
+describe("normaliseSearchQuery", () => {
+  it("adds the qualifiers GitHub requires for a raw query", () => {
+    const query = normaliseSearchQuery('label:"good first issue" language:go archived:false');
+    expect(query).toBe('is:issue is:open label:"good first issue" language:go archived:false');
+  });
+
+  it("leaves a query that already selects issues and state alone", () => {
+    const raw = "is:issue is:open label:bug";
+    expect(normaliseSearchQuery(raw)).toBe(raw);
+    expect(normaliseSearchQuery("is:pr is:closed label:bug")).toBe("is:pr is:closed label:bug");
+  });
+
+  it("adds only the state when the query already selects issues", () => {
+    expect(normaliseSearchQuery("is:issue label:bug")).toBe("is:open is:issue label:bug");
+  });
+
+  it("ignores surrounding whitespace", () => {
+    expect(normaliseSearchQuery("  label:bug  ")).toBe("is:issue is:open label:bug");
+    expect(normaliseSearchQuery("   ")).toBe("");
   });
 });
 

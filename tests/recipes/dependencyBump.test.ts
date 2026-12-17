@@ -27,6 +27,29 @@ describe("parseDependencyBump", () => {
     expect(parseDependencyBump("upgrade dependencies")).toBeNull();
     expect(parseDependencyBump("bump the version of lodash")).toBeNull();
   });
+
+  it("reads through a determiner and one descriptor word", () => {
+    expect(parseDependencyBump("Bump the codeanalyzer-go pin from 0.3.0 to 0.4.0")).toEqual({
+      name: "codeanalyzer-go",
+      from: "0.3.0",
+      to: "0.4.0",
+    });
+    expect(parseDependencyBump("update the axios dependency from 1.6.0 to 1.7.0")).toEqual({
+      name: "axios",
+      from: "1.6.0",
+      to: "1.7.0",
+    });
+    expect(parseDependencyBump("bump react package from 18.2.0 to 18.3.0")).toEqual({
+      name: "react",
+      from: "18.2.0",
+      to: "18.3.0",
+    });
+  });
+
+  it("still leaves a project version move to the version-bump recipe", () => {
+    expect(parseDependencyBump("bump the version from 1.0.0 to 1.1.0")).toBeNull();
+    expect(parseDependencyBump("release version 1.2.3 → 1.2.4")).toBeNull();
+  });
 });
 
 describe("dependency-bump recipe", () => {
