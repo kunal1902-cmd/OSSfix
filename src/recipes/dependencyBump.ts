@@ -11,12 +11,14 @@ import {
 } from "./common.js";
 
 /**
- * "bump lodash from 4.17.20 to 4.17.21", "update @types/node 20.1.0 -> 20.2.0".
+ * "bump lodash from 4.17.20 to 4.17.21", "update @types/node 20.1.0 -> 20.2.0",
+ * "bump the codeanalyzer-go pin from 0.3.0 to 0.4.0".
  * The issue has to name both versions, so the edit is a lookup rather than a
- * judgement call.
+ * judgement call. A determiner ("the") and one descriptor ("pin", "dependency",
+ * "package") are tolerated because issues are written in prose.
  */
 const BUMP_PATTERN =
-  /\b(?:bump|upgrade|update)\s+[`"']?(@?[A-Za-z0-9][\w./@:-]*)[`"']?\s+(?:from\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\s*(?:to|→|->)\s*v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/i;
+  /\b(?:bump|upgrade|update)\s+(?:the\s+)?[`"']?(@?[A-Za-z0-9][\w./@:-]*)[`"']?(?:\s+(?:pin|dependency|package))?\s+(?:from\s+)?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\s*(?:to|→|->)\s*v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/i;
 
 export interface DependencyBumpMatch {
   name: string;
