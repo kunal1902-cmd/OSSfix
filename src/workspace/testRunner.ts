@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Config } from "../config.js";
 import { logger as defaultLogger, type Logger } from "../logger.js";
+import { dockerDaemonRunning } from "../util/docker.js";
 import { UserError } from "../util/errors.js";
 import { formatDuration, truncateTail } from "../util/text.js";
 import { commandExists, runShell, runTool } from "../util/shell.js";
@@ -175,7 +176,14 @@ async function runInDocker(options: VerifyOptions & { command: string; usedFallb
   const started = Date.now();
   if (!(await commandExists("docker", ["--version"]))) {
     throw new UserError("Docker sandbox requested but Docker is not available.", {
-      hint: "Install/start Docker, or set test.sandbox: host (less isolated).",
+      hint: "Install Docker, or set test.sandbox: host (less isolated).",
+    });
+  }
+  // The CLI existing is not enough: without the daemon every command exits
+  // non-zero, which would look like failing tests instead of a missing sandbox.
+  if (!(await dockerDaemonRunning())) {
+    throw new UserError("Docker sandbox requested but the Docker daemon is not running.", {
+      hint: "Start Docker Desktop, or set test.sandbox: host (less isolated).",
     });
   }
   const image = dockerImageFor(plan, testConfig.dockerImage);
